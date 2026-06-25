@@ -1,0 +1,35 @@
+{
+  "name": "mail-chat-engine",
+  "version": "0.1.0",
+  "description": "Email-to-chat engine with raw RFC822 storage, conversation indexing, and transport adapters.",
+  "type": "module",
+  "private": true,
+  "packageManager": "pnpm@9.15.0",
+  "scripts": {
+    "build": "tsc -b",
+    "check": "biome check . && tsc -b",
+    "format": "biome format --write .",
+    "lint": "biome lint .",
+    "test": "vitest run"
+  },
+  "exports": {
+    ".": "./packages/core/src/index.ts"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.8.1",
+    "imapflow": "^1.0.181",
+    "mailparser": "^3.7.2",
+    "nodemailer": "^6.10.0",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^1.9.4",
+    "@changesets/cli": "^2.27.12",
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/mailparser": "^3.4.5",
+    "@types/node": "^22.10.7",
+    "@types/nodemailer": "^6.4.17",
+    "typescript": "^5.7.3",
+    "vitest": "^2.1.8"
+  }
+}

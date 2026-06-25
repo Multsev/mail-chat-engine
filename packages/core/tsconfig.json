@@ -1,0 +1,16 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "references": [
+    { "path": "../types" },
+    { "path": "../parser" },
+    { "path": "../conversation" },
+    { "path": "../storage" },
+    { "path": "../smtp" },
+    { "path": "../imap" }
+  ],
+  "include": ["src/**/*.ts"]
+}

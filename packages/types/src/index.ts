@@ -1,0 +1,306 @@
+import { z } from "zod";
+
+/**
+ * Stable opaque identifier used by the chat projection.
+ */
+export type EntityId = string;
+
+/**
+ * Original email payload. This is the source of truth for every derived chat object.
+ */
+export interface RawEmail {
+  readonly id: EntityId;
+  readonly accountId: EntityId;
+  readonly mailbox: string;
+  readonly uid: number;
+  readonly rfc822: Buffer;
+  readonly receivedAt: Date;
+}
+
+/**
+ * A person or organization shown as one conversation in the product UI.
+ */
+export interface Chat {
+  readonly id: EntityId;
+  readonly title: string;
+  readonly kind: "person" | "organization";
+  readonly participants: readonly Participant[];
+  readonly lastMessageAt: Date;
+  readonly unreadCount: number;
+}
+
+/**
+ * Email thread rendered as a topic inside a chat.
+ */
+export interface Topic {
+  readonly id: EntityId;
+  readonly chatId: EntityId;
+  readonly subject: string;
+  readonly messageCount: number;
+  readonly lastMessageAt: Date;
+  readonly unreadCount: number;
+}
+
+/**
+ * Message shown in a topic. It is derived from one raw RFC822 email.
+ */
+export interface Message {
+  readonly id: EntityId;
+  readonly topicId: EntityId;
+  readonly rawEmailId: EntityId;
+  readonly direction: "incoming" | "outgoing";
+  readonly from: Participant;
+  readonly to: readonly Participant[];
+  readonly cc: readonly Participant[];
+  readonly subject: string;
+  readonly body: MessageBody;
+  readonly attachments: readonly Attachment[];
+  readonly sentAt: Date;
+  readonly read: boolean;
+  readonly headers: ThreadHeaders;
+}
+
+/**
+ * Plain text and HTML variants suitable for UI rendering.
+ */
+export interface MessageBody {
+  readonly text: string;
+  readonly html?: string | undefined;
+}
+
+/**
+ * File attachment metadata. Content is read through the attachment repository API.
+ */
+export interface Attachment {
+  readonly id: EntityId;
+  readonly messageId: EntityId;
+  readonly filename: string;
+  readonly contentType: string;
+  readonly size: number;
+  readonly contentId?: string | undefined;
+}
+
+/**
+ * Sender or recipient identity normalized from email headers.
+ */
+export interface Participant {
+  readonly name?: string | undefined;
+  readonly email: string;
+}
+
+/**
+ * RFC thread headers required to preserve email client compatibility.
+ */
+export interface ThreadHeaders {
+  readonly messageId: string;
+  readonly inReplyTo?: string | undefined;
+  readonly references: readonly string[];
+}
+
+/**
+ * Parsed email shape used by the conversation indexer.
+ */
+export interface ParsedEmail {
+  readonly messageId: string;
+  readonly subject: string;
+  readonly from: Participant;
+  readonly to: readonly Participant[];
+  readonly cc: readonly Participant[];
+  readonly date: Date;
+  readonly body: MessageBody;
+  readonly attachments: readonly ParsedAttachment[];
+  readonly inReplyTo?: string | undefined;
+  readonly references: readonly string[];
+}
+
+/**
+ * Attachment content extracted from MIME.
+ */
+export interface ParsedAttachment {
+  readonly filename: string;
+  readonly contentType: string;
+  readonly content: Buffer;
+  readonly contentId?: string | undefined;
+}
+
+/**
+ * Email parser boundary.
+ */
+export interface EmailParser {
+  parse(rawEmail: RawEmail): Promise<ParsedEmail>;
+}
+
+/**
+ * Durable raw email storage boundary.
+ */
+export interface RawEmailRepository {
+  save(rawEmail: RawEmail): Promise<void>;
+  get(id: EntityId): Promise<RawEmail | undefined>;
+  list(accountId: EntityId): Promise<readonly RawEmail[]>;
+}
+
+/**
+ * Derived chat projection storage boundary.
+ */
+export interface ConversationRepository {
+  upsertProjection(projection: ConversationProjection): Promise<void>;
+  listChats(): Promise<readonly Chat[]>;
+  getChat(chatId: EntityId): Promise<Chat | undefined>;
+  listTopics(chatId: EntityId): Promise<readonly Topic[]>;
+  getTopic(topicId: EntityId): Promise<Topic | undefined>;
+  listMessages(topicId: EntityId): Promise<readonly Message[]>;
+  getAttachment(attachmentId: EntityId): Promise<StoredAttachment | undefined>;
+  markRead(messageId: EntityId): Promise<void>;
+}
+
+/**
+ * Complete derived projection for one raw email.
+ */
+export interface ConversationProjection {
+  readonly chat: Chat;
+  readonly topic: Topic;
+  readonly message: Message;
+  readonly attachments: readonly StoredAttachment[];
+}
+
+/**
+ * Attachment metadata and content persisted by storage.
+ */
+export interface StoredAttachment extends Attachment {
+  readonly content: Buffer;
+}
+
+/**
+ * IMAP-like source of raw emails. Implementations may use real IMAP, local files, or tests.
+ */
+export interface MailSource {
+  connect(): Promise<void>;
+  disconnect(): Promise<void>;
+  fetchNew(): AsyncIterable<RawEmail>;
+  markRead(rawEmailId: EntityId): Promise<void>;
+}
+
+/**
+ * SMTP-like outbound transport.
+ */
+export interface MailTransport {
+  connect(): Promise<void>;
+  disconnect(): Promise<void>;
+  send(message: OutboundEmail): Promise<SendResult>;
+}
+
+/**
+ * Email prepared for SMTP delivery.
+ */
+export interface OutboundEmail {
+  readonly from: Participant;
+  readonly to: readonly Participant[];
+  readonly cc: readonly Participant[];
+  readonly bcc: readonly Participant[];
+  readonly subject: string;
+  readonly text: string;
+  readonly html?: string | undefined;
+  readonly attachments: readonly OutboundAttachment[];
+  readonly headers: ThreadHeaders;
+}
+
+/**
+ * Outbound attachment payload.
+ */
+export interface OutboundAttachment {
+  readonly filename: string;
+  readonly contentType: string;
+  readonly content: Buffer;
+  readonly contentId?: string | undefined;
+}
+
+/**
+ * Delivery result returned by the mail transport.
+ */
+export interface SendResult {
+  readonly messageId: string;
+}
+
+/**
+ * Input for a new outgoing topic message.
+ */
+export interface SendMessageInput {
+  readonly chatId: EntityId;
+  readonly from: Participant;
+  readonly to: readonly Participant[];
+  readonly cc?: readonly Participant[] | undefined;
+  readonly bcc?: readonly Participant[] | undefined;
+  readonly subject: string;
+  readonly text: string;
+  readonly html?: string | undefined;
+  readonly attachments?: readonly OutboundAttachment[] | undefined;
+}
+
+/**
+ * Input for reply and reply-all.
+ */
+export interface ReplyInput {
+  readonly topicId: EntityId;
+  readonly messageId: EntityId;
+  readonly from: Participant;
+  readonly text: string;
+  readonly html?: string | undefined;
+  readonly attachments?: readonly OutboundAttachment[] | undefined;
+}
+
+/**
+ * Input for forwarding a message.
+ */
+export interface ForwardInput {
+  readonly messageId: EntityId;
+  readonly from: Participant;
+  readonly to: readonly Participant[];
+  readonly cc?: readonly Participant[] | undefined;
+  readonly bcc?: readonly Participant[] | undefined;
+  readonly text: string;
+  readonly html?: string | undefined;
+}
+
+/**
+ * Search request for chat-facing data.
+ */
+export interface SearchQuery {
+  readonly text: string;
+  readonly chatId?: EntityId | undefined;
+  readonly topicId?: EntityId | undefined;
+  readonly limit?: number | undefined;
+}
+
+/**
+ * Search result returned as message hits.
+ */
+export interface SearchResult {
+  readonly messages: readonly Message[];
+}
+
+export const participantSchema = z.object({
+  name: z.string().min(1).optional(),
+  email: z.string().email(),
+});
+
+export const sendMessageInputSchema = z.object({
+  chatId: z.string().min(1),
+  from: participantSchema,
+  to: z.array(participantSchema).min(1),
+  cc: z.array(participantSchema).optional(),
+  bcc: z.array(participantSchema).optional(),
+  subject: z.string().min(1),
+  text: z.string().min(1),
+  html: z.string().optional(),
+  attachments: z.array(z.unknown()).optional(),
+});
+
+/**
+ * Error raised by public APIs when input validation fails.
+ */
+export class MailChatValidationError extends Error {
+  public constructor(message: string) {
+    super(message);
+    this.name = "MailChatValidationError";
+  }
+}

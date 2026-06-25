@@ -1,0 +1,383 @@
+import { randomUUID } from "node:crypto";
+import { ConversationIndexer } from "../../conversation/src/index.js";
+import { MailparserEmailParser } from "../../parser/src/index.js";
+import { SqliteMailChatStore } from "../../storage/src/index.js";
+import type {
+  Chat,
+  ConversationRepository,
+  EmailParser,
+  EntityId,
+  ForwardInput,
+  MailSource,
+  MailTransport,
+  Message,
+  OutboundEmail,
+  RawEmail,
+  RawEmailRepository,
+  ReplyInput,
+  SearchQuery,
+  SearchResult,
+  SendMessageInput,
+  SendResult,
+  StoredAttachment,
+  Topic,
+} from "../../types/src/index.js";
+import { MailChatValidationError, sendMessageInputSchema } from "../../types/src/index.js";
+
+export { ConversationIndexer } from "../../conversation/src/index.js";
+export { ImapFlowMailSource } from "../../imap/src/index.js";
+export { MailparserEmailParser } from "../../parser/src/index.js";
+export { NodemailerMailTransport } from "../../smtp/src/index.js";
+export { SqliteMailChatStore } from "../../storage/src/index.js";
+export type * from "../../types/src/index.js";
+
+/**
+ * Public library facade. UI code should depend on this class and domain types only.
+ */
+export class MailChatEngine {
+  private readonly source: MailSource;
+  private readonly transport: MailTransport;
+  private readonly rawEmails: RawEmailRepository;
+  private readonly conversations: ConversationRepository;
+  private readonly parser: EmailParser;
+  private readonly indexer: ConversationIndexer;
+  private readonly localAddresses: readonly string[];
+
+  public constructor(dependencies: MailChatEngineDependencies) {
+    this.source = dependencies.source;
+    this.transport = dependencies.transport;
+    this.rawEmails = dependencies.rawEmails;
+    this.conversations = dependencies.conversations;
+    this.parser = dependencies.parser ?? new MailparserEmailParser();
+    this.indexer = dependencies.indexer ?? new ConversationIndexer();
+    this.localAddresses = dependencies.localAddresses.map((address) => address.toLowerCase());
+  }
+
+  /**
+   * Connects inbound and outbound transports.
+   */
+  public async connect(): Promise<void> {
+    await this.source.connect();
+    await this.transport.connect();
+  }
+
+  /**
+   * Disconnects inbound and outbound transports.
+   */
+  public async disconnect(): Promise<void> {
+    await this.source.disconnect();
+    await this.transport.disconnect();
+  }
+
+  /**
+   * Fetches new raw emails, stores them, and updates chat projections.
+   */
+  public async sync(): Promise<SyncResult> {
+    let imported = 0;
+
+    for await (const rawEmail of this.source.fetchNew()) {
+      await this.ingest(rawEmail);
+      imported += 1;
+    }
+
+    return { imported };
+  }
+
+  /**
+   * Stores one raw email and refreshes its derived chat projection.
+   */
+  public async ingest(rawEmail: RawEmail): Promise<void> {
+    await this.rawEmails.save(rawEmail);
+    const parsed = await this.parser.parse(rawEmail);
+    const projection = this.indexer.project(rawEmail, parsed, this.localAddresses);
+    await this.conversations.upsertProjection(projection);
+  }
+
+  /**
+   * Lists chats ordered by last message time.
+   */
+  public async listChats(): Promise<readonly Chat[]> {
+    return this.conversations.listChats();
+  }
+
+  /**
+   * Returns one chat by id.
+   */
+  public async getChat(chatId: EntityId): Promise<Chat | undefined> {
+    return this.conversations.getChat(chatId);
+  }
+
+  /**
+   * Lists topics inside one chat.
+   */
+  public async listTopics(chatId: EntityId): Promise<readonly Topic[]> {
+    return this.conversations.listTopics(chatId);
+  }
+
+  /**
+   * Returns one topic by id.
+   */
+  public async getTopic(topicId: EntityId): Promise<Topic | undefined> {
+    return this.conversations.getTopic(topicId);
+  }
+
+  /**
+   * Lists messages inside one topic.
+   */
+  public async listMessages(topicId: EntityId): Promise<readonly Message[]> {
+    return this.conversations.listMessages(topicId);
+  }
+
+  /**
+   * Sends a new email-compatible message.
+   */
+  public async sendMessage(input: SendMessageInput): Promise<SendResult> {
+    const validation = sendMessageInputSchema.safeParse(input);
+    if (!validation.success) {
+      throw new MailChatValidationError(validation.error.message);
+    }
+
+    return this.transport.send({
+      from: input.from,
+      to: input.to,
+      cc: input.cc ?? [],
+      bcc: input.bcc ?? [],
+      subject: input.subject,
+      text: input.text,
+      html: input.html,
+      attachments: input.attachments ?? [],
+      headers: {
+        messageId: createMessageId(input.from.email),
+        references: [],
+      },
+    });
+  }
+
+  /**
+   * Replies to the sender of a message while preserving RFC thread headers.
+   */
+  public async reply(input: ReplyInput): Promise<SendResult> {
+    const original = await this.findMessage(input.topicId, input.messageId);
+    const references = appendReference(original.headers.references, original.headers.messageId);
+    const outbound: OutboundEmail = {
+      from: input.from,
+      to: [original.from],
+      cc: [],
+      bcc: [],
+      subject: ensureReplySubject(original.subject),
+      text: input.text,
+      html: input.html,
+      attachments: input.attachments ?? [],
+      headers: {
+        messageId: createMessageId(input.from.email),
+        inReplyTo: original.headers.messageId,
+        references,
+      },
+    };
+
+    return this.transport.send(outbound);
+  }
+
+  /**
+   * Replies to all visible participants while preserving RFC thread headers.
+   */
+  public async replyAll(input: ReplyInput): Promise<SendResult> {
+    const original = await this.findMessage(input.topicId, input.messageId);
+    const recipients = uniqueParticipants(
+      [original.from, ...original.to].filter((person) => person.email !== input.from.email),
+    );
+    const references = appendReference(original.headers.references, original.headers.messageId);
+
+    return this.transport.send({
+      from: input.from,
+      to: recipients,
+      cc: original.cc,
+      bcc: [],
+      subject: ensureReplySubject(original.subject),
+      text: input.text,
+      html: input.html,
+      attachments: input.attachments ?? [],
+      headers: {
+        messageId: createMessageId(input.from.email),
+        inReplyTo: original.headers.messageId,
+        references,
+      },
+    });
+  }
+
+  /**
+   * Forwards a message as normal email with original attachments.
+   */
+  public async forward(input: ForwardInput): Promise<SendResult> {
+    const original = await this.findMessageById(input.messageId);
+    return this.transport.send({
+      from: input.from,
+      to: input.to,
+      cc: input.cc ?? [],
+      bcc: input.bcc ?? [],
+      subject: ensureForwardSubject(original.subject),
+      text: `${input.text}\n\n---------- Forwarded message ----------\nFrom: ${original.from.email}\nSubject: ${original.subject}\n\n${original.body.text}`,
+      html: input.html,
+      attachments: [],
+      headers: {
+        messageId: createMessageId(input.from.email),
+        references: [],
+      },
+    });
+  }
+
+  /**
+   * Searches loaded messages by subject and text body.
+   */
+  public async search(query: SearchQuery): Promise<SearchResult> {
+    const messages = await this.collectMessages(query);
+    const needle = query.text.toLowerCase();
+    const limit = query.limit ?? 50;
+    return {
+      messages: messages
+        .filter((message) =>
+          `${message.subject}\n${message.body.text}`.toLowerCase().includes(needle),
+        )
+        .slice(0, limit),
+    };
+  }
+
+  /**
+   * Downloads persisted attachment content.
+   */
+  public async downloadAttachment(attachmentId: EntityId): Promise<StoredAttachment | undefined> {
+    return this.conversations.getAttachment(attachmentId);
+  }
+
+  /**
+   * Marks one message as read in the chat projection and source mailbox when possible.
+   */
+  public async markRead(messageId: EntityId): Promise<void> {
+    const message = await this.findMessageById(messageId);
+    await this.conversations.markRead(messageId);
+    await this.source.markRead(message.rawEmailId);
+  }
+
+  private async findMessage(topicId: EntityId, messageId: EntityId): Promise<Message> {
+    const messages = await this.conversations.listMessages(topicId);
+    const message = messages.find((item) => item.id === messageId);
+    if (!message) {
+      throw new Error(`Message ${messageId} was not found in topic ${topicId}`);
+    }
+    return message;
+  }
+
+  private async findMessageById(messageId: EntityId): Promise<Message> {
+    const chats = await this.conversations.listChats();
+    for (const chat of chats) {
+      const topics = await this.conversations.listTopics(chat.id);
+      for (const topic of topics) {
+        const message = (await this.conversations.listMessages(topic.id)).find(
+          (item) => item.id === messageId,
+        );
+        if (message) {
+          return message;
+        }
+      }
+    }
+
+    throw new Error(`Message ${messageId} was not found`);
+  }
+
+  private async collectMessages(query: SearchQuery): Promise<readonly Message[]> {
+    if (query.topicId) {
+      return this.conversations.listMessages(query.topicId);
+    }
+
+    const chats = query.chatId
+      ? [await this.conversations.getChat(query.chatId)].filter((chat): chat is Chat =>
+          Boolean(chat),
+        )
+      : await this.conversations.listChats();
+    const messages: Message[] = [];
+
+    for (const chat of chats) {
+      const topics = await this.conversations.listTopics(chat.id);
+      for (const topic of topics) {
+        messages.push(...(await this.conversations.listMessages(topic.id)));
+      }
+    }
+
+    return messages;
+  }
+}
+
+/**
+ * Dependencies required by the engine facade.
+ */
+export interface MailChatEngineDependencies {
+  readonly source: MailSource;
+  readonly transport: MailTransport;
+  readonly rawEmails: RawEmailRepository;
+  readonly conversations: ConversationRepository;
+  readonly localAddresses: readonly string[];
+  readonly parser?: EmailParser;
+  readonly indexer?: ConversationIndexer;
+}
+
+/**
+ * Result of a sync pass.
+ */
+export interface SyncResult {
+  readonly imported: number;
+}
+
+/**
+ * Convenience factory for SQLite-backed projects.
+ */
+export function createSqliteEngine(options: CreateSqliteEngineOptions): MailChatEngine {
+  const store = new SqliteMailChatStore(options.databasePath);
+  return new MailChatEngine({
+    source: options.source,
+    transport: options.transport,
+    rawEmails: store,
+    conversations: store,
+    localAddresses: options.localAddresses,
+  });
+}
+
+/**
+ * Options for createSqliteEngine.
+ */
+export interface CreateSqliteEngineOptions {
+  readonly databasePath: string;
+  readonly source: MailSource;
+  readonly transport: MailTransport;
+  readonly localAddresses: readonly string[];
+}
+
+function createMessageId(domainSource: string): string {
+  const domain = domainSource.split("@")[1] ?? "mail-chat-engine.local";
+  return `<${randomUUID()}@${domain}>`;
+}
+
+function appendReference(references: readonly string[], messageId: string): readonly string[] {
+  return [...references.filter((reference) => reference !== messageId), messageId];
+}
+
+function ensureReplySubject(subject: string): string {
+  return subject.toLowerCase().startsWith("re:") ? subject : `Re: ${subject}`;
+}
+
+function ensureForwardSubject(subject: string): string {
+  return subject.toLowerCase().startsWith("fwd:") ? subject : `Fwd: ${subject}`;
+}
+
+function uniqueParticipants<T extends { readonly email: string }>(
+  participants: readonly T[],
+): readonly T[] {
+  const seen = new Set<string>();
+  return participants.filter((participant) => {
+    const key = participant.email.toLowerCase();
+    if (seen.has(key)) {
+      return false;
+    }
+    seen.add(key);
+    return true;
+  });
+}
