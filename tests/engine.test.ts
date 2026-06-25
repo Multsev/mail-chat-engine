@@ -66,7 +66,7 @@ describe("MailChatEngine", () => {
     await engine.sync();
     await engine.sync();
 
-    expect(source.afterUidValues).toEqual([undefined, 10]);
+    expect(source.afterUidValues).toEqual([undefined]);
     expect((await engine.listChats())[0]?.unreadCount).toBe(1);
 
     store.close();
@@ -261,6 +261,7 @@ class FakeSource implements MailSource {
       accountId: this.accountId,
       mailbox: this.mailbox,
       uidValidity: "fixture-validity",
+      uidNext: 11,
     };
   }
 

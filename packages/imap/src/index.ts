@@ -32,6 +32,7 @@ export class ImapFlowMailSource implements MailSource {
       accountId: this.accountId,
       mailbox: this.mailbox,
       uidValidity: mailbox.uidValidity.toString(),
+      uidNext: mailbox.uidNext,
     };
   }
 
@@ -46,6 +47,7 @@ export class ImapFlowMailSource implements MailSource {
         accountId: this.accountId,
         mailbox: this.mailbox,
         uidValidity: mailbox.uidValidity.toString(),
+        uidNext: mailbox.uidNext,
       };
     }
 

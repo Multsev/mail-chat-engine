@@ -11,6 +11,9 @@ importers:
       better-sqlite3:
         specifier: ^11.8.1
         version: 11.10.0
+      iconv-lite:
+        specifier: ^0.7.2
+        version: 0.7.2
       imapflow:
         specifier: ^1.0.181
         version: 1.4.2

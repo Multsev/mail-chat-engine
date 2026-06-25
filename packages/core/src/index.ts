@@ -96,6 +96,18 @@ export class MailChatEngine {
       (!mailboxState.uidValidity ||
         !storedState.uidValidity ||
         storedState.uidValidity === mailboxState.uidValidity);
+    const cursorIsAtMailboxEnd =
+      canUseStoredCursor &&
+      mailboxState.uidNext !== undefined &&
+      storedState.lastUid >= mailboxState.uidNext - 1;
+
+    if (cursorIsAtMailboxEnd) {
+      return {
+        imported,
+        lastUid: storedState.lastUid,
+        uidValidity: mailboxState.uidValidity,
+      };
+    }
 
     for await (const rawEmail of this.source.fetchNew({
       afterUid: canUseStoredCursor ? storedState.lastUid : undefined,

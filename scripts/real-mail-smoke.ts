@@ -2,15 +2,20 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import {
   ImapFlowMailSource,
-  NodemailerMailTransport,
+  type MailTransport,
+  type OutboundEmail,
+  type SendResult,
   createSqliteEngine,
 } from "../packages/core/src/index.js";
 
 const env = loadEnv(resolve(".env"));
 const databasePath = required(env, "MAIL_CHAT_DATABASE_PATH");
 const maxMessages = Number(env.MAIL_CHAT_MAX_MESSAGES ?? "20");
+const smtpEnabled = parseBoolean(env.MAIL_CHAT_SMTP_ENABLED ?? "false");
 
 mkdirSync(dirname(databasePath), { recursive: true });
+
+const transport = smtpEnabled ? await createSmtpTransport(env) : createDisabledMailTransport();
 
 const engine = createSqliteEngine({
   databasePath,
@@ -23,21 +28,14 @@ const engine = createSqliteEngine({
       host: required(env, "MAIL_CHAT_IMAP_HOST"),
       port: Number(required(env, "MAIL_CHAT_IMAP_PORT")),
       secure: parseBoolean(required(env, "MAIL_CHAT_IMAP_SECURE")),
+      logger: false,
       auth: {
         user: required(env, "MAIL_CHAT_IMAP_USER"),
         pass: required(env, "MAIL_CHAT_IMAP_PASS"),
       },
     },
   }),
-  transport: new NodemailerMailTransport({
-    host: required(env, "MAIL_CHAT_SMTP_HOST"),
-    port: Number(required(env, "MAIL_CHAT_SMTP_PORT")),
-    secure: parseBoolean(required(env, "MAIL_CHAT_SMTP_SECURE")),
-    auth: {
-      user: required(env, "MAIL_CHAT_SMTP_USER"),
-      pass: required(env, "MAIL_CHAT_SMTP_PASS"),
-    },
-  }),
+  transport,
 });
 
 await engine.connect();
@@ -109,4 +107,29 @@ function unquote(value: string): string {
   }
 
   return value;
+}
+
+async function createSmtpTransport(env: Record<string, string>): Promise<MailTransport> {
+  const { NodemailerMailTransport } = await import("../packages/core/src/index.js");
+  return new NodemailerMailTransport({
+    host: required(env, "MAIL_CHAT_SMTP_HOST"),
+    port: Number(required(env, "MAIL_CHAT_SMTP_PORT")),
+    secure: parseBoolean(required(env, "MAIL_CHAT_SMTP_SECURE")),
+    auth: {
+      user: required(env, "MAIL_CHAT_SMTP_USER"),
+      pass: required(env, "MAIL_CHAT_SMTP_PASS"),
+    },
+  });
+}
+
+function createDisabledMailTransport(): MailTransport {
+  return {
+    async connect(): Promise<void> {},
+
+    async disconnect(): Promise<void> {},
+
+    async send(_message: OutboundEmail): Promise<SendResult> {
+      throw new Error("SMTP is disabled for this smoke run");
+    },
+  };
 }

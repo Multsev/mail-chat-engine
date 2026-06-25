@@ -216,6 +216,7 @@ export interface MailboxState {
   readonly accountId: EntityId;
   readonly mailbox: string;
   readonly uidValidity?: string | undefined;
+  readonly uidNext?: number | undefined;
 }
 
 /**
