@@ -19,12 +19,12 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/your-org/mail-chat-engine.git"
+    "url": "https://github.com/Multsev/mail-chat-engine.git"
   },
   "bugs": {
-    "url": "https://github.com/your-org/mail-chat-engine/issues"
+    "url": "https://github.com/Multsev/mail-chat-engine/issues"
   },
-  "homepage": "https://github.com/your-org/mail-chat-engine#readme",
+  "homepage": "https://github.com/Multsev/mail-chat-engine#readme",
   "keywords": ["email", "imap", "smtp", "mime", "chat", "messaging"],
   "exports": {
     ".": {
