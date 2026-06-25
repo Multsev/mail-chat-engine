@@ -1,8 +1,12 @@
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { type AddressObject, type Attachment as MailAttachment, simpleParser } from "mailparser";
 import MailComposer from "nodemailer/lib/mail-composer/index.js";
 import type {
   EmailComposer,
   EmailParser,
+  MailSource,
+  MailboxState,
   OutboundEmail,
   ParsedAttachment,
   ParsedEmail,
@@ -66,6 +70,58 @@ export class NodemailerEmailComposer implements EmailComposer {
       .compile()
       .build();
   }
+}
+
+/**
+ * Local .eml file source for fixtures, migration tests, and offline imports.
+ */
+export class EmlFileMailSource implements MailSource {
+  public readonly accountId: string;
+  public readonly mailbox: string;
+
+  public constructor(private readonly options: EmlFileMailSourceOptions) {
+    this.accountId = options.accountId;
+    this.mailbox = options.mailbox ?? "EML";
+  }
+
+  public async connect(): Promise<void> {}
+
+  public async disconnect(): Promise<void> {}
+
+  public async getMailboxState(): Promise<MailboxState> {
+    return {
+      accountId: this.accountId,
+      mailbox: this.mailbox,
+      uidNext: this.options.files.length + 1,
+    };
+  }
+
+  public async *fetchNew(): AsyncIterable<RawEmail> {
+    let uid = 1;
+    for (const file of this.options.files) {
+      const rfc822 = await readFile(file);
+      yield {
+        id: `eml:${createHash("sha256").update(rfc822).digest("hex").slice(0, 32)}`,
+        accountId: this.accountId,
+        mailbox: this.mailbox,
+        uid,
+        rfc822,
+        receivedAt: new Date(0),
+      };
+      uid += 1;
+    }
+  }
+
+  public async markRead(_rawEmailId: string): Promise<void> {}
+}
+
+/**
+ * Options for reading local .eml files as raw email.
+ */
+export interface EmlFileMailSourceOptions {
+  readonly accountId: string;
+  readonly mailbox?: string | undefined;
+  readonly files: readonly string[];
 }
 
 function toParticipant(

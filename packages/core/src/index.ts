@@ -1,6 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { ConversationIndexer } from "../../conversation/src/index.js";
-import { MailparserEmailParser, NodemailerEmailComposer } from "../../parser/src/index.js";
+import {
+  EmlFileMailSource,
+  MailparserEmailParser,
+  NodemailerEmailComposer,
+} from "../../parser/src/index.js";
 import { SqliteMailChatStore } from "../../storage/src/index.js";
 import type {
   Chat,
@@ -9,8 +13,11 @@ import type {
   EmailParser,
   EntityId,
   ForwardInput,
+  MailChatEvent,
+  MailChatEventListener,
   MailSource,
   MailTransport,
+  MailboxRoleMap,
   Message,
   OutboundEmail,
   RawEmail,
@@ -24,12 +31,18 @@ import type {
   SyncOptions,
   SyncStateRepository,
   Topic,
+  WatchHandle,
+  WatchOptions,
 } from "../../types/src/index.js";
 import { MailChatValidationError, sendMessageInputSchema } from "../../types/src/index.js";
 
 export { ConversationIndexer } from "../../conversation/src/index.js";
 export { ImapFlowMailSource } from "../../imap/src/index.js";
-export { MailparserEmailParser, NodemailerEmailComposer } from "../../parser/src/index.js";
+export {
+  EmlFileMailSource,
+  MailparserEmailParser,
+  NodemailerEmailComposer,
+} from "../../parser/src/index.js";
 export { NodemailerMailTransport } from "../../smtp/src/index.js";
 export { SqliteMailChatStore } from "../../storage/src/index.js";
 export type * from "../../types/src/index.js";
@@ -49,6 +62,8 @@ export class MailChatEngine {
   private readonly localAddresses: readonly string[];
   private readonly outboundAccountId: EntityId;
   private readonly sentMailbox: string;
+  private readonly listeners = new Set<MailChatEventListener>();
+  private syncInProgress: Promise<SyncResult> | undefined;
 
   public constructor(dependencies: MailChatEngineDependencies) {
     this.source = dependencies.source;
@@ -84,6 +99,19 @@ export class MailChatEngine {
    * Fetches new raw emails, stores them, and updates chat projections.
    */
   public async sync(options: SyncOptions = {}): Promise<SyncResult> {
+    if (this.syncInProgress) {
+      return this.syncInProgress;
+    }
+
+    this.syncInProgress = this.runSync(options);
+    try {
+      return await this.syncInProgress;
+    } finally {
+      this.syncInProgress = undefined;
+    }
+  }
+
+  private async runSync(options: SyncOptions): Promise<SyncResult> {
     let imported = 0;
     let lastUid: number | undefined;
     const mailboxState = await this.source.getMailboxState();
@@ -137,6 +165,67 @@ export class MailChatEngine {
   }
 
   /**
+   * Subscribes to chat-facing engine events.
+   */
+  public on(listener: MailChatEventListener): () => void {
+    this.listeners.add(listener);
+    return () => this.off(listener);
+  }
+
+  /**
+   * Removes a previously registered event listener.
+   */
+  public off(listener: MailChatEventListener): void {
+    this.listeners.delete(listener);
+  }
+
+  /**
+   * Watches the underlying source and syncs when new mailbox changes arrive.
+   */
+  public async watch(options: WatchOptions = {}): Promise<WatchHandle> {
+    if (!this.source.watch) {
+      throw new Error("Configured mail source does not support watch()");
+    }
+
+    return this.source.watch(async () => {
+      await this.sync();
+    }, options);
+  }
+
+  /**
+   * Discovers source mailboxes mapped to common roles.
+   */
+  public async getMailboxRoles(): Promise<MailboxRoleMap> {
+    const mailboxes = (await this.source.listMailboxes?.()) ?? [];
+    const roles: MutableMailboxRoleMap = {};
+
+    for (const mailbox of mailboxes) {
+      switch (mailbox.specialUse) {
+        case "\\Inbox":
+          roles.inbox = mailbox.path;
+          break;
+        case "\\Sent":
+          roles.sent = mailbox.path;
+          break;
+        case "\\Archive":
+          roles.archive = mailbox.path;
+          break;
+        case "\\Trash":
+          roles.trash = mailbox.path;
+          break;
+        case "\\Drafts":
+          roles.drafts = mailbox.path;
+          break;
+        case "\\Junk":
+          roles.junk = mailbox.path;
+          break;
+      }
+    }
+
+    return roles;
+  }
+
+  /**
    * Stores one raw email and refreshes its derived chat projection.
    */
   public async ingest(rawEmail: RawEmail): Promise<void> {
@@ -144,6 +233,9 @@ export class MailChatEngine {
     const parsed = await this.parser.parse(rawEmail);
     const projection = this.indexer.project(rawEmail, parsed, this.localAddresses);
     await this.conversations.upsertProjection(projection);
+    this.emit({ type: "message.created", ...projection });
+    this.emit({ type: "topic.updated", chat: projection.chat, topic: projection.topic });
+    this.emit({ type: "chat.updated", chat: projection.chat });
   }
 
   /**
@@ -368,7 +460,20 @@ export class MailChatEngine {
 
   private async sendAndIngest(message: OutboundEmail): Promise<SendResult> {
     const rawEmail = await this.composeRawSentEmail(message);
-    const result = await this.transport.send(message);
+    let result: SendResult;
+    try {
+      result = await this.transport.send(message);
+    } catch (error) {
+      this.emit({
+        type: "delivery.failed",
+        failure: {
+          message,
+          failedAt: new Date(),
+          reason: error instanceof Error ? error.message : "Unknown delivery failure",
+        },
+      });
+      throw error;
+    }
     await this.ingest(rawEmail);
     return result;
   }
@@ -395,6 +500,12 @@ export class MailChatEngine {
     }
     return attachments;
   }
+
+  private emit(event: MailChatEvent): void {
+    for (const listener of this.listeners) {
+      listener(event);
+    }
+  }
 }
 
 /**
@@ -413,6 +524,10 @@ export interface MailChatEngineDependencies {
   readonly outboundAccountId?: EntityId | undefined;
   readonly sentMailbox?: string | undefined;
 }
+
+type MutableMailboxRoleMap = {
+  -readonly [Key in keyof MailboxRoleMap]: MailboxRoleMap[Key];
+};
 
 /**
  * Result of a sync pass.

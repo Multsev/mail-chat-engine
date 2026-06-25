@@ -233,6 +233,7 @@ export class SqliteMailChatStore
         body_html text,
         sent_at text not null,
         read integer not null,
+        delivery text,
         header_message_id text not null,
         header_in_reply_to text,
         header_references text not null
@@ -248,6 +249,7 @@ export class SqliteMailChatStore
         content blob not null
       );
     `);
+    this.addColumnIfMissing("messages", "delivery", "text");
   }
 
   private upsertChat(chat: Chat): void {
@@ -301,10 +303,10 @@ export class SqliteMailChatStore
       .prepare(
         `insert or replace into messages
         (id, topic_id, chat_id, raw_email_id, direction, from_participant, to_participants,
-        cc_participants, subject, body_text, body_html, sent_at, read, header_message_id,
+        cc_participants, subject, body_text, body_html, sent_at, read, delivery, header_message_id,
         header_in_reply_to, header_references)
         values (@id, @topicId, @chatId, @rawEmailId, @direction, @fromParticipant, @toParticipants,
-        @ccParticipants, @subject, @bodyText, @bodyHtml, @sentAt, @read, @headerMessageId,
+        @ccParticipants, @subject, @bodyText, @bodyHtml, @sentAt, @read, @delivery, @headerMessageId,
         @headerInReplyTo, @headerReferences)`,
       )
       .run({
@@ -321,6 +323,7 @@ export class SqliteMailChatStore
         bodyHtml: message.body.html ?? null,
         sentAt: message.sentAt.toISOString(),
         read: existing?.read ?? (message.read ? 1 : 0),
+        delivery: JSON.stringify(message.delivery),
         headerMessageId: message.headers.messageId,
         headerInReplyTo: message.headers.inReplyTo ?? null,
         headerReferences: JSON.stringify(message.headers.references),
@@ -383,6 +386,15 @@ export class SqliteMailChatStore
       .all(messageId) as AttachmentRow[];
     return rows.map(toAttachment);
   }
+
+  private addColumnIfMissing(table: string, column: string, definition: string): void {
+    const rows = this.database.prepare(`pragma table_info(${table})`).all() as Array<{
+      readonly name: string;
+    }>;
+    if (!rows.some((row) => row.name === column)) {
+      this.database.prepare(`alter table ${table} add column ${column} ${definition}`).run();
+    }
+  }
 }
 
 interface RawEmailRow {
@@ -434,6 +446,7 @@ interface MessageRow {
   readonly body_html: string | null;
   readonly sent_at: string;
   readonly read: 0 | 1;
+  readonly delivery: string | null;
   readonly header_message_id: string;
   readonly header_in_reply_to: string | null;
   readonly header_references: string;
@@ -515,6 +528,11 @@ function toMessage(row: MessageRow, attachments: readonly Attachment[]): Message
     attachments,
     sentAt: new Date(row.sent_at),
     read: row.read === 1,
+    delivery: row.delivery
+      ? JSON.parse(row.delivery)
+      : row.direction === "outgoing"
+        ? { status: "sent", deliveredAt: new Date(row.sent_at) }
+        : { status: "received" },
     headers: {
       messageId: row.header_message_id,
       inReplyTo: row.header_in_reply_to ?? undefined,

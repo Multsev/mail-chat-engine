@@ -1,9 +1,11 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
 import {
+  EmlFileMailSource,
   MailChatEngine,
+  type MailChatEvent,
   type MailSource,
   type MailTransport,
   type MailboxState,
@@ -39,6 +41,23 @@ describe("MailChatEngine", () => {
     const messages = await engine.listMessages(topics[0]?.id ?? "");
     expect(messages).toHaveLength(1);
     expect(messages[0]?.body.text).toContain("Please review");
+
+    store.close();
+  });
+
+  test("emits chat-facing events when a message is created", async () => {
+    const { engine, store } = createEngine(tempDirs, [rawEmail()]);
+    const events: MailChatEvent[] = [];
+    engine.on((event) => events.push(event));
+
+    await engine.sync();
+
+    expect(events.map((event) => event.type)).toEqual([
+      "message.created",
+      "topic.updated",
+      "chat.updated",
+    ]);
+    expect(events[0]?.type === "message.created" ? events[0].message.subject : "").toBe("Contract");
 
     store.close();
   });
@@ -129,6 +148,9 @@ describe("MailChatEngine", () => {
     const transport = new FailingTransport();
     const { engine, store } = createEngine(tempDirs, [], new FakeSource([]), transport);
 
+    const events: MailChatEvent[] = [];
+    engine.on((event) => events.push(event));
+
     await expect(
       engine.sendMessage({
         chatId: "chat-id-from-ui",
@@ -141,6 +163,7 @@ describe("MailChatEngine", () => {
 
     expect(await engine.listChats()).toHaveLength(0);
     expect(await store.list("outbound")).toHaveLength(0);
+    expect(events[0]?.type).toBe("delivery.failed");
 
     store.close();
   });
@@ -203,13 +226,99 @@ describe("MailChatEngine", () => {
 
     store.close();
   });
+
+  test("watch syncs when the source reports mailbox changes", async () => {
+    const source = new FakeSource([rawEmail()]);
+    const { engine, store } = createEngine(tempDirs, [], source);
+
+    await engine.watch();
+    await source.emitChange();
+
+    expect(await engine.listChats()).toHaveLength(1);
+
+    store.close();
+  });
+
+  test("discovers mailbox roles from special-use folders", async () => {
+    const source = new FakeSource([]);
+    const { engine, store } = createEngine(tempDirs, [], source);
+
+    await expect(engine.getMailboxRoles()).resolves.toEqual({
+      inbox: "INBOX",
+      sent: "Sent",
+      archive: "Archive",
+      trash: "Trash",
+    });
+
+    store.close();
+  });
+
+  test("imports .eml files as raw email", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "mail-chat-engine-eml-"));
+    tempDirs.push(dir);
+    const file = join(dir, "gmail.eml");
+    writeFileSync(file, rawEmail().rfc822);
+    const source = new EmlFileMailSource({ accountId: "fixtures", files: [file] });
+    const { engine, store } = createEngine(tempDirs, [], source);
+
+    await engine.sync({ useStoredCursor: false });
+
+    expect((await engine.listChats())[0]?.title).toBe("Ivan Petrov");
+    expect(await store.list("fixtures")).toHaveLength(1);
+
+    store.close();
+  });
+
+  test("parses html-only email body", async () => {
+    const { engine, store } = createEngine(tempDirs, [rawHtmlOnlyEmail()]);
+
+    await engine.sync();
+
+    const chat = (await engine.listChats())[0];
+    const topic = (await engine.listTopics(chat?.id ?? ""))[0];
+    const message = (await engine.listMessages(topic?.id ?? ""))[0];
+    expect(message?.body.html).toContain("<strong>Hello</strong>");
+
+    store.close();
+  });
+
+  test("stores large attachments without changing raw email", async () => {
+    const { engine, store } = createEngine(tempDirs, [rawEmailWithLargeAttachment()]);
+
+    await engine.sync();
+
+    const chat = (await engine.listChats())[0];
+    const topic = (await engine.listTopics(chat?.id ?? ""))[0];
+    const message = (await engine.listMessages(topic?.id ?? ""))[0];
+    const attachment = message?.attachments[0];
+    expect(attachment?.size).toBe(1024 * 1024);
+    expect(await engine.downloadAttachment(attachment?.id ?? "")).toMatchObject({
+      filename: "large.bin",
+      size: 1024 * 1024,
+    });
+
+    store.close();
+  });
+
+  test("marks delivery status notifications as bounced", async () => {
+    const { engine, store } = createEngine(tempDirs, [rawBounceEmail()]);
+
+    await engine.sync();
+
+    const chat = (await engine.listChats())[0];
+    const topic = (await engine.listTopics(chat?.id ?? ""))[0];
+    const message = (await engine.listMessages(topic?.id ?? ""))[0];
+    expect(message?.delivery.status).toBe("bounced");
+
+    store.close();
+  });
 });
 
 function createEngine(
   tempDirs: string[],
   emails: readonly RawEmail[],
-  source: FakeSource = new FakeSource(emails),
-  transport: FakeTransport = new FakeTransport(),
+  source: MailSource = new FakeSource(emails),
+  transport: MailTransport = new FakeTransport(),
 ): { readonly engine: MailChatEngine; readonly store: SqliteMailChatStore } {
   const dir = mkdtempSync(join(tmpdir(), "mail-chat-engine-"));
   tempDirs.push(dir);
@@ -259,6 +368,86 @@ function rawEmailWithAttachment(): RawEmail {
   };
 }
 
+function rawEmailWithLargeAttachment(): RawEmail {
+  return {
+    id: "raw-large-attachment-1",
+    accountId: "account-1",
+    mailbox: "INBOX",
+    uid: 12,
+    receivedAt: new Date("2026-01-04T03:04:05.000Z"),
+    rfc822: Buffer.from(
+      [
+        "Message-ID: <large-attachment-1@example.com>",
+        "From: Gmail Sender <gmail.sender@example.com>",
+        "To: Me <me@example.com>",
+        "Subject: Large attachment",
+        "Date: Sun, 04 Jan 2026 03:04:05 +0000",
+        "MIME-Version: 1.0",
+        'Content-Type: multipart/mixed; boundary="large-boundary"',
+        "",
+        "--large-boundary",
+        "Content-Type: text/plain; charset=utf-8",
+        "",
+        "Large file attached.",
+        "--large-boundary",
+        'Content-Type: application/octet-stream; name="large.bin"',
+        "Content-Transfer-Encoding: base64",
+        'Content-Disposition: attachment; filename="large.bin"',
+        "",
+        Buffer.alloc(1024 * 1024, 7).toString("base64"),
+        "--large-boundary--",
+        "",
+      ].join("\r\n"),
+    ),
+  };
+}
+
+function rawHtmlOnlyEmail(): RawEmail {
+  return {
+    id: "raw-html-only-1",
+    accountId: "account-1",
+    mailbox: "INBOX",
+    uid: 13,
+    receivedAt: new Date("2026-01-05T03:04:05.000Z"),
+    rfc822: Buffer.from(
+      [
+        "Message-ID: <html-only-1@example.com>",
+        "From: Apple Mail <apple@example.com>",
+        "To: Me <me@example.com>",
+        "Subject: HTML only",
+        "Date: Mon, 05 Jan 2026 03:04:05 +0000",
+        "MIME-Version: 1.0",
+        "Content-Type: text/html; charset=utf-8",
+        "",
+        "<html><body><strong>Hello</strong> from Apple Mail</body></html>",
+      ].join("\r\n"),
+    ),
+  };
+}
+
+function rawBounceEmail(): RawEmail {
+  return {
+    id: "raw-bounce-1",
+    accountId: "account-1",
+    mailbox: "INBOX",
+    uid: 14,
+    receivedAt: new Date("2026-01-06T03:04:05.000Z"),
+    rfc822: Buffer.from(
+      [
+        "Message-ID: <bounce-1@example.com>",
+        "From: MAILER-DAEMON@example.com",
+        "To: Me <me@example.com>",
+        "Subject: Delivery Status Notification (Failure)",
+        "Date: Tue, 06 Jan 2026 03:04:05 +0000",
+        "MIME-Version: 1.0",
+        "Content-Type: text/plain; charset=utf-8",
+        "",
+        "Delivery failed.",
+      ].join("\r\n"),
+    ),
+  };
+}
+
 function rawEmail(): RawEmail {
   return {
     id: "raw-1",
@@ -288,6 +477,7 @@ class FakeSource implements MailSource {
   public readonly mailbox = "INBOX";
   public readonly readIds: string[] = [];
   public readonly afterUidValues: Array<number | undefined> = [];
+  private changeHandler: (() => Promise<void> | void) | undefined;
 
   public constructor(private readonly emails: readonly RawEmail[]) {}
 
@@ -314,6 +504,31 @@ class FakeSource implements MailSource {
       }
       yield email;
     }
+  }
+
+  public async listMailboxes(): Promise<
+    readonly Array<{ readonly path: string; readonly specialUse?: string | undefined }>
+  > {
+    return [
+      { path: "INBOX", specialUse: "\\Inbox" },
+      { path: "Sent", specialUse: "\\Sent" },
+      { path: "Archive", specialUse: "\\Archive" },
+      { path: "Trash", specialUse: "\\Trash" },
+    ];
+  }
+
+  public async watch(onChange: () => Promise<void> | void): Promise<{ close(): Promise<void> }> {
+    this.changeHandler = onChange;
+    return {
+      close: async () => {
+        this.changeHandler = undefined;
+      },
+    };
+  }
+
+  public async emitChange(): Promise<void> {
+    await this.changeHandler?.();
+    await new Promise((resolve) => setTimeout(resolve, 0));
   }
 
   public async markRead(rawEmailId: string): Promise<void> {

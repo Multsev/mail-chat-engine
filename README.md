@@ -99,6 +99,10 @@ await engine.disconnect();
 - `search(query)`
 - `downloadAttachment(attachmentId)`
 - `markRead(messageId)`
+- `watch(options)`
+- `on(listener)`
+- `off(listener)`
+- `getMailboxRoles()`
 
 ## Структура проекта
 
@@ -141,16 +145,19 @@ pnpm smoke:real-mail
 - `uidValidity` и последний UID в SQLite;
 - инкрементальная синхронизация через сохраненный cursor;
 - ограничение `maxMessages`;
+- IMAP IDLE/watch через `watch()`;
+- события `message.created`, `topic.updated`, `chat.updated`, `delivery.failed`;
+- special-use mapping для `INBOX`, `Sent`, `Archive`, `Trash`, `Drafts`, `Junk`;
+- импорт локальных `.eml` файлов через `EmlFileMailSource`;
 - локальная SQLite-база в `tmp/`, если использовать `.env.example` как основу.
 
 Перед работой с боевым ящиком стоит дописать:
 
-- настройку папок: `INBOX`, `Sent`, архив, пользовательские папки;
-- импорт `.eml` fixture-файлов, чтобы проверять реальные письма без подключения к IMAP;
-- тесты на реальные MIME-случаи: Gmail, Outlook, Apple Mail, кириллица, HTML+plain, вложения,
-  длинные `References`;
-- явную политику отправки: когда сохранять исходящее письмо, что делать при SMTP-ошибке, как
-  показывать неотправленные сообщения.
+- retry/outbox для повторной отправки после SMTP-ошибки;
+- расширенный разбор delivery status notification по RFC 3464;
+- синхронизацию удаления/архивации/перемещения писем между IMAP и проекцией;
+- тесты на реальные `.eml` файлы из Gmail, Outlook и Apple Mail, если такие fixture-файлы можно
+  добавить в репозиторий без персональных данных.
 
 ## Добавление новых возможностей
 

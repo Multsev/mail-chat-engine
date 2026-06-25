@@ -57,8 +57,19 @@ export interface Message {
   readonly attachments: readonly Attachment[];
   readonly sentAt: Date;
   readonly read: boolean;
+  readonly delivery: DeliveryState;
   readonly headers: ThreadHeaders;
 }
+
+/**
+ * Delivery state suitable for UI badges and retry decisions.
+ */
+export type DeliveryState =
+  | { readonly status: "received" }
+  | { readonly status: "sending" }
+  | { readonly status: "sent"; readonly deliveredAt: Date }
+  | { readonly status: "failed"; readonly failedAt: Date; readonly reason: string }
+  | { readonly status: "bounced"; readonly bouncedAt: Date; readonly reason: string };
 
 /**
  * Plain text and HTML variants suitable for UI rendering.
@@ -206,7 +217,23 @@ export interface MailSource {
   disconnect(): Promise<void>;
   getMailboxState(): Promise<MailboxState>;
   fetchNew(options?: FetchNewOptions): AsyncIterable<RawEmail>;
+  watch?(onChange: () => Promise<void> | void, options?: WatchOptions): Promise<WatchHandle>;
+  listMailboxes?(): Promise<readonly MailboxInfo[]>;
   markRead(rawEmailId: EntityId): Promise<void>;
+}
+
+/**
+ * Handle returned by a long-running mailbox watcher.
+ */
+export interface WatchHandle {
+  close(): Promise<void>;
+}
+
+/**
+ * Options for a source watch session.
+ */
+export interface WatchOptions {
+  readonly signal?: AbortSignal | undefined;
 }
 
 /**
@@ -217,6 +244,36 @@ export interface MailboxState {
   readonly mailbox: string;
   readonly uidValidity?: string | undefined;
   readonly uidNext?: number | undefined;
+}
+
+/**
+ * Mailbox discovered from the remote source.
+ */
+export interface MailboxInfo {
+  readonly path: string;
+  readonly specialUse?:
+    | "\\Inbox"
+    | "\\Sent"
+    | "\\Archive"
+    | "\\Trash"
+    | "\\Drafts"
+    | "\\Junk"
+    | "\\Flagged"
+    | "\\All"
+    | string
+    | undefined;
+}
+
+/**
+ * Chat-facing mailbox role mapping.
+ */
+export interface MailboxRoleMap {
+  readonly inbox?: string | undefined;
+  readonly sent?: string | undefined;
+  readonly archive?: string | undefined;
+  readonly trash?: string | undefined;
+  readonly drafts?: string | undefined;
+  readonly junk?: string | undefined;
 }
 
 /**
@@ -267,6 +324,15 @@ export interface OutboundAttachment {
  */
 export interface SendResult {
   readonly messageId: string;
+}
+
+/**
+ * Result for failed outbound delivery attempts.
+ */
+export interface DeliveryFailure {
+  readonly message: OutboundEmail;
+  readonly failedAt: Date;
+  readonly reason: string;
 }
 
 /**
@@ -334,6 +400,25 @@ export interface SyncOptions {
   readonly since?: Date | undefined;
   readonly useStoredCursor?: boolean | undefined;
 }
+
+/**
+ * Event payloads emitted by MailChatEngine.
+ */
+export type MailChatEvent =
+  | {
+      readonly type: "message.created";
+      readonly chat: Chat;
+      readonly topic: Topic;
+      readonly message: Message;
+    }
+  | { readonly type: "topic.updated"; readonly chat: Chat; readonly topic: Topic }
+  | { readonly type: "chat.updated"; readonly chat: Chat }
+  | { readonly type: "delivery.failed"; readonly failure: DeliveryFailure };
+
+/**
+ * MailChatEngine event listener.
+ */
+export type MailChatEventListener = (event: MailChatEvent) => void;
 
 export const participantSchema = z.object({
   name: z.string().min(1).optional(),

@@ -4,8 +4,11 @@ import type {
   EntityId,
   FetchNewOptions,
   MailSource,
+  MailboxInfo,
   MailboxState,
   RawEmail,
+  WatchHandle,
+  WatchOptions,
 } from "../../types/src/index.js";
 
 /**
@@ -90,6 +93,42 @@ export class ImapFlowMailSource implements MailSource {
         break;
       }
     }
+  }
+
+  public async listMailboxes(): Promise<readonly MailboxInfo[]> {
+    const mailboxes = await this.client.list();
+    return mailboxes.map((mailbox) => ({
+      path: mailbox.path,
+      specialUse: mailbox.specialUse,
+    }));
+  }
+
+  public async watch(
+    onChange: () => Promise<void> | void,
+    options: WatchOptions = {},
+  ): Promise<WatchHandle> {
+    const existsListener = (): void => {
+      void onChange();
+    };
+    this.client.on("exists", existsListener);
+
+    if (options.signal) {
+      options.signal.addEventListener(
+        "abort",
+        () => {
+          this.client.off("exists", existsListener);
+        },
+        { once: true },
+      );
+    }
+
+    void this.client.idle();
+
+    return {
+      close: async () => {
+        this.client.off("exists", existsListener);
+      },
+    };
   }
 
   public async markRead(rawEmailId: EntityId): Promise<void> {

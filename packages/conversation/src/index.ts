@@ -50,6 +50,10 @@ export class ConversationIndexer {
       attachments,
       sentAt: parsed.date,
       read: direction === "outgoing",
+      delivery:
+        direction === "outgoing"
+          ? { status: "sent", deliveredAt: parsed.date }
+          : detectBounce(parsed),
       headers: {
         messageId: parsed.messageId,
         inReplyTo: parsed.inReplyTo,
@@ -77,6 +81,23 @@ export class ConversationIndexer {
 
     return { chat, topic, message, attachments };
   }
+}
+
+function detectBounce(parsed: ParsedEmail): Message["delivery"] {
+  const sender = parsed.from.email.toLowerCase();
+  if (
+    sender.includes("mailer-daemon") ||
+    sender.startsWith("postmaster@") ||
+    parsed.subject.toLowerCase().includes("delivery status notification")
+  ) {
+    return {
+      status: "bounced",
+      bouncedAt: parsed.date,
+      reason: parsed.subject,
+    };
+  }
+
+  return { status: "received" };
 }
 
 /**
