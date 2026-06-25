@@ -131,6 +131,13 @@ export interface EmailParser {
 }
 
 /**
+ * Outbound MIME composer boundary used to persist sent email as raw RFC822.
+ */
+export interface EmailComposer {
+  compose(message: OutboundEmail): Promise<Buffer>;
+}
+
+/**
  * Durable raw email storage boundary.
  */
 export interface RawEmailRepository {

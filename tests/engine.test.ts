@@ -84,6 +84,56 @@ describe("MailChatEngine", () => {
     store.close();
   });
 
+  test("sendMessage persists sent raw email into chat projection", async () => {
+    const transport = new FakeTransport();
+    const { engine, store } = createEngine(tempDirs, [], new FakeSource([]), transport);
+
+    await engine.sendMessage({
+      chatId: "chat-id-from-ui",
+      from: { email: "me@example.com", name: "Me" },
+      to: [{ email: "ivan@example.com", name: "Ivan Petrov" }],
+      subject: "Follow up",
+      text: "I will send the file today.",
+    });
+
+    const chats = await engine.listChats();
+    const topics = await engine.listTopics(chats[0]?.id ?? "");
+    const messages = await engine.listMessages(topics[0]?.id ?? "");
+    const rawEmails = await store.list("outbound");
+
+    expect(transport.sent).toHaveLength(1);
+    expect(rawEmails).toHaveLength(1);
+    expect(rawEmails[0]?.mailbox).toBe("Sent");
+    expect(messages[0]?.direction).toBe("outgoing");
+    expect(messages[0]?.headers.messageId).toBe(transport.sent[0]?.headers.messageId);
+    expect(messages[0]?.body.text).toContain("I will send the file");
+
+    store.close();
+  });
+
+  test("forward includes stored attachments from the original message", async () => {
+    const transport = new FakeTransport();
+    const { engine, store } = createEngine(tempDirs, [], new FakeSource([]), transport);
+    await engine.ingest(rawEmailWithAttachment());
+
+    const chat = (await engine.listChats())[0];
+    const topic = (await engine.listTopics(chat?.id ?? ""))[0];
+    const original = (await engine.listMessages(topic?.id ?? ""))[0];
+
+    await engine.forward({
+      messageId: original?.id ?? "",
+      from: { email: "me@example.com", name: "Me" },
+      to: [{ email: "legal@example.com", name: "Legal" }],
+      text: "Forwarding for review.",
+    });
+
+    expect(transport.sent[0]?.attachments).toHaveLength(1);
+    expect(transport.sent[0]?.attachments[0]?.filename).toBe("contract.txt");
+    expect(transport.sent[0]?.attachments[0]?.content.toString("utf8")).toBe("attached contract");
+
+    store.close();
+  });
+
   test("search and markRead work through chat-facing APIs", async () => {
     const source = new FakeSource([rawEmail()]);
     const { engine, store } = createEngine(tempDirs, [], source);
@@ -119,6 +169,40 @@ function createEngine(
     localAddresses: ["me@example.com"],
   });
   return { engine, store };
+}
+
+function rawEmailWithAttachment(): RawEmail {
+  return {
+    id: "raw-attachment-1",
+    accountId: "account-1",
+    mailbox: "INBOX",
+    uid: 11,
+    receivedAt: new Date("2026-01-03T03:04:05.000Z"),
+    rfc822: Buffer.from(
+      [
+        "Message-ID: <attachment-1@example.com>",
+        "From: Ivan Petrov <ivan@example.com>",
+        "To: Me <me@example.com>",
+        "Subject: Contract with attachment",
+        "Date: Sat, 03 Jan 2026 03:04:05 +0000",
+        "MIME-Version: 1.0",
+        'Content-Type: multipart/mixed; boundary="mail-chat-boundary"',
+        "",
+        "--mail-chat-boundary",
+        "Content-Type: text/plain; charset=utf-8",
+        "",
+        "The file is attached.",
+        "--mail-chat-boundary",
+        'Content-Type: text/plain; name="contract.txt"',
+        "Content-Transfer-Encoding: base64",
+        'Content-Disposition: attachment; filename="contract.txt"',
+        "",
+        Buffer.from("attached contract", "utf8").toString("base64"),
+        "--mail-chat-boundary--",
+        "",
+      ].join("\r\n"),
+    ),
+  };
 }
 
 function rawEmail(): RawEmail {

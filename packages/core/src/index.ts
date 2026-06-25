@@ -1,10 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { ConversationIndexer } from "../../conversation/src/index.js";
-import { MailparserEmailParser } from "../../parser/src/index.js";
+import { MailparserEmailParser, NodemailerEmailComposer } from "../../parser/src/index.js";
 import { SqliteMailChatStore } from "../../storage/src/index.js";
 import type {
   Chat,
   ConversationRepository,
+  EmailComposer,
   EmailParser,
   EntityId,
   ForwardInput,
@@ -26,7 +27,7 @@ import { MailChatValidationError, sendMessageInputSchema } from "../../types/src
 
 export { ConversationIndexer } from "../../conversation/src/index.js";
 export { ImapFlowMailSource } from "../../imap/src/index.js";
-export { MailparserEmailParser } from "../../parser/src/index.js";
+export { MailparserEmailParser, NodemailerEmailComposer } from "../../parser/src/index.js";
 export { NodemailerMailTransport } from "../../smtp/src/index.js";
 export { SqliteMailChatStore } from "../../storage/src/index.js";
 export type * from "../../types/src/index.js";
@@ -40,8 +41,11 @@ export class MailChatEngine {
   private readonly rawEmails: RawEmailRepository;
   private readonly conversations: ConversationRepository;
   private readonly parser: EmailParser;
+  private readonly composer: EmailComposer;
   private readonly indexer: ConversationIndexer;
   private readonly localAddresses: readonly string[];
+  private readonly outboundAccountId: EntityId;
+  private readonly sentMailbox: string;
 
   public constructor(dependencies: MailChatEngineDependencies) {
     this.source = dependencies.source;
@@ -49,8 +53,11 @@ export class MailChatEngine {
     this.rawEmails = dependencies.rawEmails;
     this.conversations = dependencies.conversations;
     this.parser = dependencies.parser ?? new MailparserEmailParser();
+    this.composer = dependencies.composer ?? new NodemailerEmailComposer();
     this.indexer = dependencies.indexer ?? new ConversationIndexer();
     this.localAddresses = dependencies.localAddresses.map((address) => address.toLowerCase());
+    this.outboundAccountId = dependencies.outboundAccountId ?? "outbound";
+    this.sentMailbox = dependencies.sentMailbox ?? "Sent";
   }
 
   /**
@@ -137,7 +144,7 @@ export class MailChatEngine {
       throw new MailChatValidationError(validation.error.message);
     }
 
-    return this.transport.send({
+    return this.sendAndIngest({
       from: input.from,
       to: input.to,
       cc: input.cc ?? [],
@@ -175,7 +182,7 @@ export class MailChatEngine {
       },
     };
 
-    return this.transport.send(outbound);
+    return this.sendAndIngest(outbound);
   }
 
   /**
@@ -188,7 +195,7 @@ export class MailChatEngine {
     );
     const references = appendReference(original.headers.references, original.headers.messageId);
 
-    return this.transport.send({
+    return this.sendAndIngest({
       from: input.from,
       to: recipients,
       cc: original.cc,
@@ -210,7 +217,9 @@ export class MailChatEngine {
    */
   public async forward(input: ForwardInput): Promise<SendResult> {
     const original = await this.findMessageById(input.messageId);
-    return this.transport.send({
+    const attachments = await this.loadStoredAttachments(original);
+
+    return this.sendAndIngest({
       from: input.from,
       to: input.to,
       cc: input.cc ?? [],
@@ -218,7 +227,12 @@ export class MailChatEngine {
       subject: ensureForwardSubject(original.subject),
       text: `${input.text}\n\n---------- Forwarded message ----------\nFrom: ${original.from.email}\nSubject: ${original.subject}\n\n${original.body.text}`,
       html: input.html,
-      attachments: [],
+      attachments: attachments.map((attachment) => ({
+        filename: attachment.filename,
+        contentType: attachment.contentType,
+        content: attachment.content,
+        contentId: attachment.contentId,
+      })),
       headers: {
         messageId: createMessageId(input.from.email),
         references: [],
@@ -305,6 +319,36 @@ export class MailChatEngine {
 
     return messages;
   }
+
+  private async sendAndIngest(message: OutboundEmail): Promise<SendResult> {
+    const rawEmail = await this.composeRawSentEmail(message);
+    const result = await this.transport.send(message);
+    await this.ingest(rawEmail);
+    return result;
+  }
+
+  private async composeRawSentEmail(message: OutboundEmail): Promise<RawEmail> {
+    const rfc822 = await this.composer.compose(message);
+    return {
+      id: createRawSentEmailId(message.headers.messageId),
+      accountId: this.outboundAccountId,
+      mailbox: this.sentMailbox,
+      uid: createRawSentUid(message.headers.messageId),
+      rfc822,
+      receivedAt: new Date(),
+    };
+  }
+
+  private async loadStoredAttachments(message: Message): Promise<readonly StoredAttachment[]> {
+    const attachments: StoredAttachment[] = [];
+    for (const attachment of message.attachments) {
+      const stored = await this.conversations.getAttachment(attachment.id);
+      if (stored) {
+        attachments.push(stored);
+      }
+    }
+    return attachments;
+  }
 }
 
 /**
@@ -316,8 +360,11 @@ export interface MailChatEngineDependencies {
   readonly rawEmails: RawEmailRepository;
   readonly conversations: ConversationRepository;
   readonly localAddresses: readonly string[];
-  readonly parser?: EmailParser;
-  readonly indexer?: ConversationIndexer;
+  readonly parser?: EmailParser | undefined;
+  readonly composer?: EmailComposer | undefined;
+  readonly indexer?: ConversationIndexer | undefined;
+  readonly outboundAccountId?: EntityId | undefined;
+  readonly sentMailbox?: string | undefined;
 }
 
 /**
@@ -338,6 +385,8 @@ export function createSqliteEngine(options: CreateSqliteEngineOptions): MailChat
     rawEmails: store,
     conversations: store,
     localAddresses: options.localAddresses,
+    outboundAccountId: options.outboundAccountId,
+    sentMailbox: options.sentMailbox,
   });
 }
 
@@ -349,6 +398,16 @@ export interface CreateSqliteEngineOptions {
   readonly source: MailSource;
   readonly transport: MailTransport;
   readonly localAddresses: readonly string[];
+  readonly outboundAccountId?: EntityId | undefined;
+  readonly sentMailbox?: string | undefined;
+}
+
+function createRawSentEmailId(messageId: string): EntityId {
+  return `sent:${createHash("sha256").update(messageId).digest("hex").slice(0, 32)}`;
+}
+
+function createRawSentUid(messageId: string): number {
+  return createHash("sha256").update(messageId).digest().readUInt32BE(0);
 }
 
 function createMessageId(domainSource: string): string {

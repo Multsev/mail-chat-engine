@@ -1,6 +1,9 @@
 import { type AddressObject, type Attachment as MailAttachment, simpleParser } from "mailparser";
+import MailComposer from "nodemailer/lib/mail-composer/index.js";
 import type {
+  EmailComposer,
   EmailParser,
+  OutboundEmail,
   ParsedAttachment,
   ParsedEmail,
   Participant,
@@ -34,6 +37,34 @@ export class MailparserEmailParser implements EmailParser {
       inReplyTo: parsed.inReplyTo ?? undefined,
       references: normalizeReferences(parsed.references),
     };
+  }
+}
+
+/**
+ * RFC822 composer powered by Nodemailer's MIME builder.
+ */
+export class NodemailerEmailComposer implements EmailComposer {
+  public async compose(message: OutboundEmail): Promise<Buffer> {
+    return new MailComposer({
+      from: formatParticipant(message.from),
+      to: message.to.map(formatParticipant),
+      cc: message.cc.map(formatParticipant),
+      bcc: message.bcc.map(formatParticipant),
+      subject: message.subject,
+      text: message.text,
+      html: message.html,
+      messageId: message.headers.messageId,
+      inReplyTo: message.headers.inReplyTo,
+      references: [...message.headers.references],
+      attachments: message.attachments.map((attachment) => ({
+        filename: attachment.filename,
+        contentType: attachment.contentType,
+        content: attachment.content,
+        cid: attachment.contentId,
+      })),
+    })
+      .compile()
+      .build();
   }
 }
 
@@ -74,4 +105,8 @@ function normalizeReferences(references: string[] | string | undefined): readonl
   }
 
   return Array.isArray(references) ? references : references.split(/\s+/).filter(Boolean);
+}
+
+function formatParticipant(participant: Participant): string {
+  return participant.name ? `${participant.name} <${participant.email}>` : participant.email;
 }
