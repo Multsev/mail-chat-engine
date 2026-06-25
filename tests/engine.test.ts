@@ -125,6 +125,45 @@ describe("MailChatEngine", () => {
     store.close();
   });
 
+  test("sendMessage does not persist outbound email when transport fails", async () => {
+    const transport = new FailingTransport();
+    const { engine, store } = createEngine(tempDirs, [], new FakeSource([]), transport);
+
+    await expect(
+      engine.sendMessage({
+        chatId: "chat-id-from-ui",
+        from: { email: "me@example.com", name: "Me" },
+        to: [{ email: "ivan@example.com", name: "Ivan Petrov" }],
+        subject: "This must not be persisted",
+        text: "SMTP is down.",
+      }),
+    ).rejects.toThrow("SMTP unavailable");
+
+    expect(await engine.listChats()).toHaveLength(0);
+    expect(await store.list("outbound")).toHaveLength(0);
+
+    store.close();
+  });
+
+  test("sendMessage rejects invalid input before transport send", async () => {
+    const transport = new FakeTransport();
+    const { engine, store } = createEngine(tempDirs, [], new FakeSource([]), transport);
+
+    await expect(
+      engine.sendMessage({
+        chatId: "",
+        from: { email: "me@example.com", name: "Me" },
+        to: [],
+        subject: "",
+        text: "",
+      }),
+    ).rejects.toThrow("String must contain at least 1 character");
+
+    expect(transport.sent).toHaveLength(0);
+
+    store.close();
+  });
+
   test("forward includes stored attachments from the original message", async () => {
     const transport = new FakeTransport();
     const { engine, store } = createEngine(tempDirs, [], new FakeSource([]), transport);
@@ -292,5 +331,15 @@ class FakeTransport implements MailTransport {
   public async send(message: OutboundEmail): Promise<SendResult> {
     this.sent.push(message);
     return { messageId: message.headers.messageId };
+  }
+}
+
+class FailingTransport implements MailTransport {
+  public async connect(): Promise<void> {}
+
+  public async disconnect(): Promise<void> {}
+
+  public async send(): Promise<SendResult> {
+    throw new Error("SMTP unavailable");
   }
 }

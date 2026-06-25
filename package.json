@@ -3,14 +3,17 @@
   "version": "0.1.0",
   "description": "Email-to-chat engine with raw RFC822 storage, conversation indexing, and transport adapters.",
   "type": "module",
-  "private": true,
   "license": "MIT",
   "packageManager": "pnpm@9.15.0",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": ["dist", "README.md", "LICENSE"],
   "scripts": {
-    "build": "tsc -b",
+    "build": "tsc -b && tsup",
     "check": "biome check . && tsc -b",
     "format": "biome format --write .",
     "lint": "biome lint .",
+    "prepack": "pnpm build",
     "smoke:real-mail": "tsx scripts/real-mail-smoke.ts",
     "test": "vitest run"
   },
@@ -24,7 +27,10 @@
   "homepage": "https://github.com/your-org/mail-chat-engine#readme",
   "keywords": ["email", "imap", "smtp", "mime", "chat", "messaging"],
   "exports": {
-    ".": "./packages/core/src/index.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
   },
   "dependencies": {
     "better-sqlite3": "^11.8.1",
@@ -41,6 +47,7 @@
     "@types/mailparser": "^3.4.5",
     "@types/node": "^22.10.7",
     "@types/nodemailer": "^6.4.17",
+    "tsup": "^8.5.1",
     "tsx": "^4.20.5",
     "typescript": "^5.7.3",
     "vitest": "^2.1.8"

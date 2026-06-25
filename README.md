@@ -40,7 +40,9 @@ pnpm smoke:real-mail
 - добавлен GitHub Actions workflow `.github/workflows/ci.yml`;
 - `.env` и локальные базы исключены из git;
 - `.env.example` хранит только названия переменных и безопасные примеры;
-- `pnpm check` и `pnpm test` используются как обязательные CI-проверки.
+- `pnpm check` и `pnpm test` используются как обязательные CI-проверки;
+- пакет собирается в `dist/index.js` и `dist/index.d.ts`;
+- перед упаковкой запускается `pnpm build`.
 
 После создания репозитория замените `your-org` в `package.json` на реальный owner GitHub.
 
