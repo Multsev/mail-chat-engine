@@ -6,6 +6,7 @@ import {
   MailChatEngine,
   type MailSource,
   type MailTransport,
+  type MailboxState,
   type OutboundEmail,
   type RawEmail,
   type SendResult,
@@ -54,6 +55,19 @@ describe("MailChatEngine", () => {
     expect(chat?.unreadCount).toBe(1);
     expect(topic?.messageCount).toBe(1);
     expect(messages).toHaveLength(1);
+
+    store.close();
+  });
+
+  test("sync uses stored cursor for incremental fetches", async () => {
+    const source = new FakeSource([rawEmail()]);
+    const { engine, store } = createEngine(tempDirs, [], source);
+
+    await engine.sync();
+    await engine.sync();
+
+    expect(source.afterUidValues).toEqual([undefined, 10]);
+    expect((await engine.listChats())[0]?.unreadCount).toBe(1);
 
     store.close();
   });
@@ -166,6 +180,7 @@ function createEngine(
     transport,
     rawEmails: store,
     conversations: store,
+    syncStates: store,
     localAddresses: ["me@example.com"],
   });
   return { engine, store };
@@ -230,7 +245,10 @@ function rawEmail(): RawEmail {
 }
 
 class FakeSource implements MailSource {
+  public readonly accountId = "account-1";
+  public readonly mailbox = "INBOX";
   public readonly readIds: string[] = [];
+  public readonly afterUidValues: Array<number | undefined> = [];
 
   public constructor(private readonly emails: readonly RawEmail[]) {}
 
@@ -238,8 +256,22 @@ class FakeSource implements MailSource {
 
   public async disconnect(): Promise<void> {}
 
-  public async *fetchNew(): AsyncIterable<RawEmail> {
+  public async getMailboxState(): Promise<MailboxState> {
+    return {
+      accountId: this.accountId,
+      mailbox: this.mailbox,
+      uidValidity: "fixture-validity",
+    };
+  }
+
+  public async *fetchNew(
+    options: { readonly afterUid?: number | undefined } = {},
+  ): AsyncIterable<RawEmail> {
+    this.afterUidValues.push(options.afterUid);
     for (const email of this.emails) {
+      if (options.afterUid && email.uid <= options.afterUid) {
+        continue;
+      }
       yield email;
     }
   }

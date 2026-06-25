@@ -10,13 +10,17 @@ import type {
   RawEmail,
   RawEmailRepository,
   StoredAttachment,
+  SyncState,
+  SyncStateRepository,
   Topic,
 } from "../../types/src/index.js";
 
 /**
  * SQLite-backed repositories for raw RFC822 email and derived chat projections.
  */
-export class SqliteMailChatStore implements RawEmailRepository, ConversationRepository {
+export class SqliteMailChatStore
+  implements RawEmailRepository, ConversationRepository, SyncStateRepository
+{
   private readonly database: Database.Database;
 
   public constructor(filename: string) {
@@ -52,6 +56,29 @@ export class SqliteMailChatStore implements RawEmailRepository, ConversationRepo
       .prepare("select * from raw_emails where account_id = ? order by received_at asc")
       .all(accountId) as RawEmailRow[];
     return rows.map(toRawEmail);
+  }
+
+  public async getSyncState(accountId: EntityId, mailbox: string): Promise<SyncState | undefined> {
+    const row = this.database
+      .prepare("select * from sync_states where account_id = ? and mailbox = ?")
+      .get(accountId, mailbox) as SyncStateRow | undefined;
+    return row ? toSyncState(row) : undefined;
+  }
+
+  public async saveSyncState(state: SyncState): Promise<void> {
+    this.database
+      .prepare(
+        `insert or replace into sync_states
+        (account_id, mailbox, uid_validity, last_uid, updated_at)
+        values (@accountId, @mailbox, @uidValidity, @lastUid, @updatedAt)`,
+      )
+      .run({
+        accountId: state.accountId,
+        mailbox: state.mailbox,
+        uidValidity: state.uidValidity ?? null,
+        lastUid: state.lastUid,
+        updatedAt: state.updatedAt.toISOString(),
+      });
   }
 
   public async upsertProjection(projection: ConversationProjection): Promise<void> {
@@ -163,6 +190,15 @@ export class SqliteMailChatStore implements RawEmailRepository, ConversationRepo
         rfc822 blob not null,
         received_at text not null,
         unique(account_id, mailbox, uid)
+      );
+
+      create table if not exists sync_states (
+        account_id text not null,
+        mailbox text not null,
+        uid_validity text,
+        last_uid integer not null,
+        updated_at text not null,
+        primary key (account_id, mailbox)
       );
 
       create table if not exists chats (
@@ -367,6 +403,14 @@ interface ChatRow {
   readonly unread_count: number;
 }
 
+interface SyncStateRow {
+  readonly account_id: string;
+  readonly mailbox: string;
+  readonly uid_validity: string | null;
+  readonly last_uid: number;
+  readonly updated_at: string;
+}
+
 interface TopicRow {
   readonly id: string;
   readonly chat_id: string;
@@ -430,6 +474,16 @@ function toChat(row: ChatRow): Chat {
     participants: JSON.parse(row.participants) as Participant[],
     lastMessageAt: new Date(row.last_message_at),
     unreadCount: row.unread_count,
+  };
+}
+
+function toSyncState(row: SyncStateRow): SyncState {
+  return {
+    accountId: row.account_id,
+    mailbox: row.mailbox,
+    uidValidity: row.uid_validity ?? undefined,
+    lastUid: row.last_uid,
+    updatedAt: new Date(row.updated_at),
   };
 }
 

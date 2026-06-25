@@ -21,6 +21,8 @@ import type {
   SendMessageInput,
   SendResult,
   StoredAttachment,
+  SyncOptions,
+  SyncStateRepository,
   Topic,
 } from "../../types/src/index.js";
 import { MailChatValidationError, sendMessageInputSchema } from "../../types/src/index.js";
@@ -40,6 +42,7 @@ export class MailChatEngine {
   private readonly transport: MailTransport;
   private readonly rawEmails: RawEmailRepository;
   private readonly conversations: ConversationRepository;
+  private readonly syncStates: SyncStateRepository | undefined;
   private readonly parser: EmailParser;
   private readonly composer: EmailComposer;
   private readonly indexer: ConversationIndexer;
@@ -52,6 +55,7 @@ export class MailChatEngine {
     this.transport = dependencies.transport;
     this.rawEmails = dependencies.rawEmails;
     this.conversations = dependencies.conversations;
+    this.syncStates = dependencies.syncStates;
     this.parser = dependencies.parser ?? new MailparserEmailParser();
     this.composer = dependencies.composer ?? new NodemailerEmailComposer();
     this.indexer = dependencies.indexer ?? new ConversationIndexer();
@@ -79,15 +83,45 @@ export class MailChatEngine {
   /**
    * Fetches new raw emails, stores them, and updates chat projections.
    */
-  public async sync(): Promise<SyncResult> {
+  public async sync(options: SyncOptions = {}): Promise<SyncResult> {
     let imported = 0;
+    let lastUid: number | undefined;
+    const mailboxState = await this.source.getMailboxState();
+    const storedState =
+      options.useStoredCursor === false
+        ? undefined
+        : await this.syncStates?.getSyncState(mailboxState.accountId, mailboxState.mailbox);
+    const canUseStoredCursor =
+      storedState &&
+      (!mailboxState.uidValidity ||
+        !storedState.uidValidity ||
+        storedState.uidValidity === mailboxState.uidValidity);
 
-    for await (const rawEmail of this.source.fetchNew()) {
+    for await (const rawEmail of this.source.fetchNew({
+      afterUid: canUseStoredCursor ? storedState.lastUid : undefined,
+      maxMessages: options.maxMessages,
+      since: options.since,
+    })) {
       await this.ingest(rawEmail);
       imported += 1;
+      lastUid = Math.max(lastUid ?? 0, rawEmail.uid);
     }
 
-    return { imported };
+    if (this.syncStates && lastUid !== undefined) {
+      await this.syncStates.saveSyncState({
+        accountId: mailboxState.accountId,
+        mailbox: mailboxState.mailbox,
+        uidValidity: mailboxState.uidValidity,
+        lastUid,
+        updatedAt: new Date(),
+      });
+    }
+
+    return {
+      imported,
+      lastUid,
+      uidValidity: mailboxState.uidValidity,
+    };
   }
 
   /**
@@ -359,6 +393,7 @@ export interface MailChatEngineDependencies {
   readonly transport: MailTransport;
   readonly rawEmails: RawEmailRepository;
   readonly conversations: ConversationRepository;
+  readonly syncStates?: SyncStateRepository | undefined;
   readonly localAddresses: readonly string[];
   readonly parser?: EmailParser | undefined;
   readonly composer?: EmailComposer | undefined;
@@ -372,6 +407,8 @@ export interface MailChatEngineDependencies {
  */
 export interface SyncResult {
   readonly imported: number;
+  readonly lastUid?: number | undefined;
+  readonly uidValidity?: string | undefined;
 }
 
 /**
@@ -384,6 +421,7 @@ export function createSqliteEngine(options: CreateSqliteEngineOptions): MailChat
     transport: options.transport,
     rawEmails: store,
     conversations: store,
+    syncStates: store,
     localAddresses: options.localAddresses,
     outboundAccountId: options.outboundAccountId,
     sentMailbox: options.sentMailbox,

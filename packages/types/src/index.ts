@@ -147,6 +147,25 @@ export interface RawEmailRepository {
 }
 
 /**
+ * Incremental synchronization cursor for one mailbox.
+ */
+export interface SyncState {
+  readonly accountId: EntityId;
+  readonly mailbox: string;
+  readonly uidValidity?: string | undefined;
+  readonly lastUid: number;
+  readonly updatedAt: Date;
+}
+
+/**
+ * Durable sync state storage boundary.
+ */
+export interface SyncStateRepository {
+  getSyncState(accountId: EntityId, mailbox: string): Promise<SyncState | undefined>;
+  saveSyncState(state: SyncState): Promise<void>;
+}
+
+/**
  * Derived chat projection storage boundary.
  */
 export interface ConversationRepository {
@@ -181,10 +200,31 @@ export interface StoredAttachment extends Attachment {
  * IMAP-like source of raw emails. Implementations may use real IMAP, local files, or tests.
  */
 export interface MailSource {
+  readonly accountId: EntityId;
+  readonly mailbox: string;
   connect(): Promise<void>;
   disconnect(): Promise<void>;
-  fetchNew(): AsyncIterable<RawEmail>;
+  getMailboxState(): Promise<MailboxState>;
+  fetchNew(options?: FetchNewOptions): AsyncIterable<RawEmail>;
   markRead(rawEmailId: EntityId): Promise<void>;
+}
+
+/**
+ * Current remote mailbox metadata.
+ */
+export interface MailboxState {
+  readonly accountId: EntityId;
+  readonly mailbox: string;
+  readonly uidValidity?: string | undefined;
+}
+
+/**
+ * Limits for fetching new raw email from a source.
+ */
+export interface FetchNewOptions {
+  readonly afterUid?: number | undefined;
+  readonly maxMessages?: number | undefined;
+  readonly since?: Date | undefined;
 }
 
 /**
@@ -283,6 +323,15 @@ export interface SearchQuery {
  */
 export interface SearchResult {
   readonly messages: readonly Message[];
+}
+
+/**
+ * Options for one synchronization pass.
+ */
+export interface SyncOptions {
+  readonly maxMessages?: number | undefined;
+  readonly since?: Date | undefined;
+  readonly useStoredCursor?: boolean | undefined;
 }
 
 export const participantSchema = z.object({

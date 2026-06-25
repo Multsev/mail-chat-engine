@@ -1,37 +1,76 @@
 import { createHash } from "node:crypto";
 import { type FetchMessageObject, ImapFlow, type ImapFlowOptions } from "imapflow";
-import type { EntityId, MailSource, RawEmail } from "../../types/src/index.js";
+import type {
+  EntityId,
+  FetchNewOptions,
+  MailSource,
+  MailboxState,
+  RawEmail,
+} from "../../types/src/index.js";
 
 /**
  * IMAP source adapter. It fetches raw RFC822 messages and leaves parsing/indexing to core modules.
  */
 export class ImapFlowMailSource implements MailSource {
   private readonly client: ImapFlow;
-  private readonly accountId: EntityId;
-  private readonly mailbox: string;
+  public readonly accountId: EntityId;
+  public readonly mailbox: string;
+  private readonly readOnly: boolean;
+  private mailboxState: MailboxState | undefined;
 
   public constructor(options: ImapMailSourceOptions) {
     this.client = new ImapFlow(options.connection);
     this.accountId = options.accountId;
     this.mailbox = options.mailbox ?? "INBOX";
+    this.readOnly = options.readOnly ?? true;
   }
 
   public async connect(): Promise<void> {
     await this.client.connect();
-    await this.client.mailboxOpen(this.mailbox);
+    const mailbox = await this.client.mailboxOpen(this.mailbox, { readOnly: this.readOnly });
+    this.mailboxState = {
+      accountId: this.accountId,
+      mailbox: this.mailbox,
+      uidValidity: mailbox.uidValidity.toString(),
+    };
   }
 
   public async disconnect(): Promise<void> {
     await this.client.logout();
   }
 
-  public async *fetchNew(): AsyncIterable<RawEmail> {
-    for await (const message of this.client.fetch("1:*", {
-      source: true,
-      uid: true,
-      envelope: true,
-    })) {
+  public async getMailboxState(): Promise<MailboxState> {
+    if (!this.mailboxState) {
+      const mailbox = await this.client.mailboxOpen(this.mailbox, { readOnly: this.readOnly });
+      this.mailboxState = {
+        accountId: this.accountId,
+        mailbox: this.mailbox,
+        uidValidity: mailbox.uidValidity.toString(),
+      };
+    }
+
+    return this.mailboxState;
+  }
+
+  public async *fetchNew(options: FetchNewOptions = {}): AsyncIterable<RawEmail> {
+    const range = options.afterUid ? `${options.afterUid + 1}:*` : "1:*";
+    let fetched = 0;
+
+    for await (const message of this.client.fetch(
+      range,
+      {
+        source: true,
+        uid: true,
+        envelope: true,
+      },
+      { uid: true },
+    )) {
       if (!message.source) {
+        continue;
+      }
+
+      const receivedAt = message.envelope?.date ?? new Date();
+      if (options.since && receivedAt < options.since) {
         continue;
       }
 
@@ -41,8 +80,13 @@ export class ImapFlowMailSource implements MailSource {
         mailbox: this.mailbox,
         uid: message.uid,
         rfc822: Buffer.from(message.source),
-        receivedAt: message.envelope?.date ?? new Date(),
+        receivedAt,
       };
+
+      fetched += 1;
+      if (options.maxMessages && fetched >= options.maxMessages) {
+        break;
+      }
     }
   }
 
@@ -60,6 +104,7 @@ export class ImapFlowMailSource implements MailSource {
 export interface ImapMailSourceOptions {
   readonly accountId: EntityId;
   readonly mailbox?: string;
+  readonly readOnly?: boolean;
   readonly connection: ImapFlowOptions;
 }
 

@@ -4,14 +4,25 @@
   "description": "Email-to-chat engine with raw RFC822 storage, conversation indexing, and transport adapters.",
   "type": "module",
   "private": true,
+  "license": "MIT",
   "packageManager": "pnpm@9.15.0",
   "scripts": {
     "build": "tsc -b",
     "check": "biome check . && tsc -b",
     "format": "biome format --write .",
     "lint": "biome lint .",
+    "smoke:real-mail": "tsx scripts/real-mail-smoke.ts",
     "test": "vitest run"
   },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/your-org/mail-chat-engine.git"
+  },
+  "bugs": {
+    "url": "https://github.com/your-org/mail-chat-engine/issues"
+  },
+  "homepage": "https://github.com/your-org/mail-chat-engine#readme",
+  "keywords": ["email", "imap", "smtp", "mime", "chat", "messaging"],
   "exports": {
     ".": "./packages/core/src/index.ts"
   },
@@ -29,6 +40,7 @@
     "@types/mailparser": "^3.4.5",
     "@types/node": "^22.10.7",
     "@types/nodemailer": "^6.4.17",
+    "tsx": "^4.20.5",
     "typescript": "^5.7.3",
     "vitest": "^2.1.8"
   }
