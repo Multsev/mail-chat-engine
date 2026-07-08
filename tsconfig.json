@@ -2,11 +2,13 @@
   "files": [],
   "references": [
     { "path": "./packages/types" },
+    { "path": "./packages/core" },
     { "path": "./packages/parser" },
     { "path": "./packages/conversation" },
     { "path": "./packages/storage" },
     { "path": "./packages/smtp" },
     { "path": "./packages/imap" },
-    { "path": "./packages/core" }
+    { "path": "./packages/server" },
+    { "path": "./packages/client" }
   ]
 }

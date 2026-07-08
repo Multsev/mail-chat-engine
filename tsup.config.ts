@@ -1,7 +1,7 @@
 import { defineConfig } from "tsup";
 
 export default defineConfig({
-  entry: ["packages/core/src/index.ts"],
+  entry: ["packages/client/src/index.ts"],
   tsconfig: "tsconfig.bundle.json",
   format: ["esm"],
   dts: true,

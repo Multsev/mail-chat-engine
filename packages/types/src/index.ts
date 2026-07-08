@@ -336,6 +336,14 @@ export interface DeliveryFailure {
 }
 
 /**
+ * Synchronization failure details emitted for observability.
+ */
+export interface SyncFailure {
+  readonly failedAt: Date;
+  readonly reason: string;
+}
+
+/**
  * Input for a new outgoing topic message.
  */
 export interface SendMessageInput {
@@ -411,9 +419,27 @@ export type MailChatEvent =
       readonly topic: Topic;
       readonly message: Message;
     }
+  | {
+      readonly type: "message.updated";
+      readonly chat: Chat;
+      readonly topic: Topic;
+      readonly message: Message;
+    }
   | { readonly type: "topic.updated"; readonly chat: Chat; readonly topic: Topic }
   | { readonly type: "chat.updated"; readonly chat: Chat }
-  | { readonly type: "delivery.failed"; readonly failure: DeliveryFailure };
+  | { readonly type: "delivery.updated"; readonly failure: DeliveryFailure }
+  | { readonly type: "sync.started"; readonly options: SyncOptions }
+  | { readonly type: "sync.completed"; readonly result: SyncResultSnapshot }
+  | { readonly type: "sync.failed"; readonly failure: SyncFailure };
+
+/**
+ * Event-safe snapshot of a completed sync pass.
+ */
+export interface SyncResultSnapshot {
+  readonly imported: number;
+  readonly lastUid?: number | undefined;
+  readonly uidValidity?: string | undefined;
+}
 
 /**
  * MailChatEngine event listener.

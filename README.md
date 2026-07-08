@@ -38,8 +38,9 @@ Raw email - единственный источник истины. Оригин
 
 Транспортные адаптеры не содержат бизнес-логики. IMAP только получает raw письма, SMTP только
 отправляет подготовленные письма, parser только разбирает MIME/RFC822, storage только хранит
-данные, а `core` связывает модули через интерфейсы. Это позволяет тестировать каждый слой отдельно
-и менять транспорт без переписывания доменной логики.
+данные. `core` содержит доменную логику и работает через интерфейсы, а `client` собирает удобный
+SDK для приложений. Это позволяет тестировать каждый слой отдельно и менять транспорт без
+переписывания доменной логики.
 
 Совместимость с обычной почтой обязательна. Исходящие письма сохраняют `Message-ID`,
 `In-Reply-To`, `References`, MIME, `text/plain`, `text/html`, вложения, reply, reply-all и forward.
@@ -78,7 +79,7 @@ pnpm smoke:real-mail
 - пакет собирается в `dist/index.js` и `dist/index.d.ts`;
 - перед упаковкой запускается `pnpm build`.
 
-После создания репозитория замените `your-org` в `package.json` на реальный owner GitHub.
+GitHub metadata хранится в `package.json`.
 
 ## Базовый пример
 
@@ -128,25 +129,63 @@ await engine.disconnect();
 - `listMessages(topicId)`
 - `sendMessage(input)`
 - `reply(input)`
-- `replyAll(input)`
 - `forward(input)`
-- `search(query)`
-- `downloadAttachment(attachmentId)`
 - `markRead(messageId)`
-- `watch(options)`
-- `on(listener)`
-- `off(listener)`
-- `getMailboxRoles()`
+- `getAttachment(attachmentId)`
+
+Дополнительные методы ядра остаются доступны для расширенных сценариев: `connect()`, `disconnect()`,
+`ingest(rawEmail)`, `getChat(chatId)`, `getTopic(topicId)`, `replyAll(input)`, `search(query)`,
+`watch(options)`, `on(listener)`, `off(listener)`, `getMailboxRoles()` и совместимый алиас
+`downloadAttachment(attachmentId)`.
+
+## События
+
+`on(listener)` подписывает приложение на стабильную событийную модель:
+
+- `message.created`
+- `message.updated`
+- `topic.updated`
+- `chat.updated`
+- `delivery.updated`
+- `sync.started`
+- `sync.completed`
+- `sync.failed`
+
+## API-слой
+
+`packages/server` дает framework-neutral API поверх ядра:
+
+- HTTP/JSON команды: `POST /sync`, `POST /messages`, `POST /messages/reply`,
+  `POST /messages/reply-all`, `POST /messages/forward`, `POST /messages/{messageId}/read`,
+  `POST /search`.
+- HTTP/JSON чтение: `GET /chats`, `GET /chats/{chatId}/topics`,
+  `GET /topics/{topicId}/messages`, `GET /attachments/{attachmentId}`.
+- Real-time события: `GET /events` через Server-Sent Events.
+- OpenAPI: `GET /openapi.json` или экспорт `mailChatOpenApiSchema`.
+- Единый формат ошибок: `{ "error": { "code": "...", "message": "..." } }`.
+
+## SDK и локальный сервис
+
+JS/TS SDK поддерживает три сценария:
+
+- desktop/web/backend in-process: `createSqliteEngine()` и прямой вызов `MailChatEngine`;
+- desktop/web/backend через HTTP: `new MailChatHttpClient({ baseUrl })`;
+- desktop-приложения с локальным loopback-сервисом: `startLocalMailChatService(engine)`.
+
+Контракт для будущих Swift/Kotlin SDK описан в `docs/sdk-contract.md`. Он опирается на HTTP/JSON,
+SSE, единый формат ошибок и OpenAPI, а не на внутренние TypeScript-классы.
 
 ## Структура проекта
 
+- `packages/core`: доменная логика писем, чатов, тем, сообщений, событий и портов ядра.
+- `packages/imap`: IMAP-адаптер на `imapflow`, который получает raw RFC822-письма.
+- `packages/smtp`: SMTP-адаптер на `nodemailer`, который отправляет подготовленные письма.
+- `packages/storage`: SQLite-хранилище raw email, cursor-состояний и производных проекций.
+- `packages/server`: framework-neutral HTTP/WebSocket API поверх `MailChatEngine`.
+- `packages/client`: SDK для приложений, публичный entrypoint пакета и удобные фабрики.
 - `packages/types`: публичные доменные типы, интерфейсы и ошибки валидации.
-- `packages/parser`: разбор MIME/RFC822 и сборка исходящих RFC822-писем.
-- `packages/conversation`: детерминированная логика построения чатов, тем и сообщений.
-- `packages/storage`: SQLite-хранилище raw email и производных проекций.
-- `packages/imap`: IMAP-адаптер на `imapflow`.
-- `packages/smtp`: SMTP-адаптер на `nodemailer`.
-- `packages/core`: публичный фасад и сборка зависимостей.
+- `packages/parser`: MIME/RFC822 parser/composer адаптеры.
+- `packages/conversation`: совместимый re-export доменного indexer из `core`.
 - `tests`: поведенческие тесты с fake-транспортами и временной SQLite-базой.
 - `docs`: заметки по архитектуре.
 - `examples`: небольшие интеграционные примеры.
@@ -180,7 +219,8 @@ pnpm smoke:real-mail
 - инкрементальная синхронизация через сохраненный cursor;
 - ограничение `maxMessages`;
 - IMAP IDLE/watch через `watch()`;
-- события `message.created`, `topic.updated`, `chat.updated`, `delivery.failed`;
+- события `message.created`, `message.updated`, `topic.updated`, `chat.updated`,
+  `delivery.updated`, `sync.started`, `sync.completed`, `sync.failed`;
 - special-use mapping для `INBOX`, `Sent`, `Archive`, `Trash`, `Drafts`, `Junk`;
 - импорт локальных `.eml` файлов через `EmlFileMailSource`;
 - локальная SQLite-база в `tmp/`, если использовать `.env.example` как основу.
@@ -195,6 +235,6 @@ pnpm smoke:real-mail
 
 ## Добавление новых возможностей
 
-Новые бизнес-правила лучше добавлять в `packages/conversation` или `packages/core`. IMAP и SMTP
-адаптеры должны оставаться транспортным слоем. Если функции нужно хранение, сначала добавьте
-контракт в `packages/types`, затем реализацию в `packages/storage`, и только потом тесты в `tests`.
+Новые бизнес-правила лучше добавлять в `packages/core`. IMAP, SMTP, parser, storage и server
+должны оставаться адаптерами вокруг ядра. Если функции нужно хранение, сначала добавьте контракт в
+`packages/types`, затем реализацию в `packages/storage`, и только потом тесты в `tests`.

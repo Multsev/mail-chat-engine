@@ -3,7 +3,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
 import {
-  EmlFileMailSource,
   MailChatEngine,
   type MailChatEvent,
   type MailSource,
@@ -12,8 +11,13 @@ import {
   type OutboundEmail,
   type RawEmail,
   type SendResult,
-  SqliteMailChatStore,
 } from "../packages/core/src/index.js";
+import {
+  EmlFileMailSource,
+  MailparserEmailParser,
+  NodemailerEmailComposer,
+} from "../packages/parser/src/index.js";
+import { SqliteMailChatStore } from "../packages/storage/src/index.js";
 
 describe("MailChatEngine", () => {
   const tempDirs: string[] = [];
@@ -53,11 +57,13 @@ describe("MailChatEngine", () => {
     await engine.sync();
 
     expect(events.map((event) => event.type)).toEqual([
+      "sync.started",
       "message.created",
       "topic.updated",
       "chat.updated",
+      "sync.completed",
     ]);
-    expect(events[0]?.type === "message.created" ? events[0].message.subject : "").toBe("Contract");
+    expect(events[1]?.type === "message.created" ? events[1].message.subject : "").toBe("Contract");
 
     store.close();
   });
@@ -163,7 +169,7 @@ describe("MailChatEngine", () => {
 
     expect(await engine.listChats()).toHaveLength(0);
     expect(await store.list("outbound")).toHaveLength(0);
-    expect(events[0]?.type).toBe("delivery.failed");
+    expect(events[0]?.type).toBe("delivery.updated");
 
     store.close();
   });
@@ -223,6 +229,41 @@ describe("MailChatEngine", () => {
     const chats = await engine.listChats();
     expect(chats[0]?.unreadCount).toBe(0);
     expect(source.readIds).toEqual([result.messages[0]?.rawEmailId]);
+
+    store.close();
+  });
+
+  test("emits message.updated when a message is marked read", async () => {
+    const source = new FakeSource([rawEmail()]);
+    const { engine, store } = createEngine(tempDirs, [], source);
+    await engine.ingest(rawEmail());
+    const events: MailChatEvent[] = [];
+    engine.on((event) => events.push(event));
+
+    const result = await engine.search({ text: "review" });
+    await engine.markRead(result.messages[0]?.id ?? "");
+
+    expect(events.map((event) => event.type)).toEqual([
+      "message.updated",
+      "topic.updated",
+      "chat.updated",
+    ]);
+    expect(events[0]?.type === "message.updated" ? events[0].message.read : false).toBe(true);
+
+    store.close();
+  });
+
+  test("emits sync.failed when synchronization fails", async () => {
+    const { engine, store } = createEngine(tempDirs, [], new FailingSource());
+    const events: MailChatEvent[] = [];
+    engine.on((event) => events.push(event));
+
+    await expect(engine.sync()).rejects.toThrow("IMAP unavailable");
+
+    expect(events.map((event) => event.type)).toEqual(["sync.started", "sync.failed"]);
+    expect(events[1]?.type === "sync.failed" ? events[1].failure.reason : "").toBe(
+      "IMAP unavailable",
+    );
 
     store.close();
   });
@@ -292,7 +333,7 @@ describe("MailChatEngine", () => {
     const message = (await engine.listMessages(topic?.id ?? ""))[0];
     const attachment = message?.attachments[0];
     expect(attachment?.size).toBe(1024 * 1024);
-    expect(await engine.downloadAttachment(attachment?.id ?? "")).toMatchObject({
+    expect(await engine.getAttachment(attachment?.id ?? "")).toMatchObject({
       filename: "large.bin",
       size: 1024 * 1024,
     });
@@ -329,6 +370,8 @@ function createEngine(
     rawEmails: store,
     conversations: store,
     syncStates: store,
+    parser: new MailparserEmailParser(),
+    composer: new NodemailerEmailComposer(),
     localAddresses: ["me@example.com"],
   });
   return { engine, store };
@@ -546,6 +589,16 @@ class FakeTransport implements MailTransport {
   public async send(message: OutboundEmail): Promise<SendResult> {
     this.sent.push(message);
     return { messageId: message.headers.messageId };
+  }
+}
+
+class FailingSource extends FakeSource {
+  public constructor() {
+    super([]);
+  }
+
+  public override async getMailboxState(): Promise<MailboxState> {
+    throw new Error("IMAP unavailable");
   }
 }
 

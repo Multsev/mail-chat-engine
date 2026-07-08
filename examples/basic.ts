@@ -2,7 +2,7 @@ import {
   ImapFlowMailSource,
   NodemailerMailTransport,
   createSqliteEngine,
-} from "../packages/core/src/index.js";
+} from "../packages/client/src/index.js";
 
 const engine = createSqliteEngine({
   databasePath: "mail-chat.sqlite",

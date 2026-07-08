@@ -1,11 +1,4 @@
 import { createHash, randomUUID } from "node:crypto";
-import { ConversationIndexer } from "../../conversation/src/index.js";
-import {
-  EmlFileMailSource,
-  MailparserEmailParser,
-  NodemailerEmailComposer,
-} from "../../parser/src/index.js";
-import { SqliteMailChatStore } from "../../storage/src/index.js";
 import type {
   Chat,
   ConversationRepository,
@@ -35,22 +28,30 @@ import type {
   WatchOptions,
 } from "../../types/src/index.js";
 import { MailChatValidationError, sendMessageInputSchema } from "../../types/src/index.js";
+import { ConversationIndexer } from "./conversation-indexer.js";
 
-export { ConversationIndexer } from "../../conversation/src/index.js";
-export { ImapFlowMailSource } from "../../imap/src/index.js";
-export {
-  EmlFileMailSource,
-  MailparserEmailParser,
-  NodemailerEmailComposer,
-} from "../../parser/src/index.js";
-export { NodemailerMailTransport } from "../../smtp/src/index.js";
-export { SqliteMailChatStore } from "../../storage/src/index.js";
+export { ConversationIndexer, stableId } from "./conversation-indexer.js";
 export type * from "../../types/src/index.js";
+
+/**
+ * Stable application-facing API exposed by the core engine and SDK.
+ */
+export interface MailChatApi {
+  sync(options?: SyncOptions): Promise<SyncResult>;
+  listChats(): Promise<readonly Chat[]>;
+  listTopics(chatId: EntityId): Promise<readonly Topic[]>;
+  listMessages(topicId: EntityId): Promise<readonly Message[]>;
+  sendMessage(input: SendMessageInput): Promise<SendResult>;
+  reply(input: ReplyInput): Promise<SendResult>;
+  forward(input: ForwardInput): Promise<SendResult>;
+  markRead(messageId: EntityId): Promise<void>;
+  getAttachment(attachmentId: EntityId): Promise<StoredAttachment | undefined>;
+}
 
 /**
  * Public library facade. UI code should depend on this class and domain types only.
  */
-export class MailChatEngine {
+export class MailChatEngine implements MailChatApi {
   private readonly source: MailSource;
   private readonly transport: MailTransport;
   private readonly rawEmails: RawEmailRepository;
@@ -71,8 +72,8 @@ export class MailChatEngine {
     this.rawEmails = dependencies.rawEmails;
     this.conversations = dependencies.conversations;
     this.syncStates = dependencies.syncStates;
-    this.parser = dependencies.parser ?? new MailparserEmailParser();
-    this.composer = dependencies.composer ?? new NodemailerEmailComposer();
+    this.parser = dependencies.parser;
+    this.composer = dependencies.composer;
     this.indexer = dependencies.indexer ?? new ConversationIndexer();
     this.localAddresses = dependencies.localAddresses.map((address) => address.toLowerCase());
     this.outboundAccountId = dependencies.outboundAccountId ?? "outbound";
@@ -103,9 +104,21 @@ export class MailChatEngine {
       return this.syncInProgress;
     }
 
+    this.emit({ type: "sync.started", options });
     this.syncInProgress = this.runSync(options);
     try {
-      return await this.syncInProgress;
+      const result = await this.syncInProgress;
+      this.emit({ type: "sync.completed", result });
+      return result;
+    } catch (error) {
+      this.emit({
+        type: "sync.failed",
+        failure: {
+          failedAt: new Date(),
+          reason: error instanceof Error ? error.message : "Unknown sync failure",
+        },
+      });
+      throw error;
     } finally {
       this.syncInProgress = undefined;
     }
@@ -395,10 +408,17 @@ export class MailChatEngine {
   }
 
   /**
-   * Downloads persisted attachment content.
+   * Returns persisted attachment metadata and content.
+   */
+  public async getAttachment(attachmentId: EntityId): Promise<StoredAttachment | undefined> {
+    return this.conversations.getAttachment(attachmentId);
+  }
+
+  /**
+   * @deprecated Use getAttachment().
    */
   public async downloadAttachment(attachmentId: EntityId): Promise<StoredAttachment | undefined> {
-    return this.conversations.getAttachment(attachmentId);
+    return this.getAttachment(attachmentId);
   }
 
   /**
@@ -408,6 +428,16 @@ export class MailChatEngine {
     const message = await this.findMessageById(messageId);
     await this.conversations.markRead(messageId);
     await this.source.markRead(message.rawEmailId);
+    const updated = await this.findMessageById(messageId);
+    const topic = await this.conversations.getTopic(updated.topicId);
+    const chats = await this.conversations.listChats();
+    const chat = topic ? chats.find((item) => item.id === topic.chatId) : undefined;
+
+    if (chat && topic) {
+      this.emit({ type: "message.updated", chat, topic, message: updated });
+      this.emit({ type: "topic.updated", chat, topic });
+      this.emit({ type: "chat.updated", chat });
+    }
   }
 
   private async findMessage(topicId: EntityId, messageId: EntityId): Promise<Message> {
@@ -465,7 +495,7 @@ export class MailChatEngine {
       result = await this.transport.send(message);
     } catch (error) {
       this.emit({
-        type: "delivery.failed",
+        type: "delivery.updated",
         failure: {
           message,
           failedAt: new Date(),
@@ -509,7 +539,7 @@ export class MailChatEngine {
 }
 
 /**
- * Dependencies required by the engine facade.
+ * Dependencies required by the domain engine.
  */
 export interface MailChatEngineDependencies {
   readonly source: MailSource;
@@ -518,8 +548,8 @@ export interface MailChatEngineDependencies {
   readonly conversations: ConversationRepository;
   readonly syncStates?: SyncStateRepository | undefined;
   readonly localAddresses: readonly string[];
-  readonly parser?: EmailParser | undefined;
-  readonly composer?: EmailComposer | undefined;
+  readonly parser: EmailParser;
+  readonly composer: EmailComposer;
   readonly indexer?: ConversationIndexer | undefined;
   readonly outboundAccountId?: EntityId | undefined;
   readonly sentMailbox?: string | undefined;
@@ -536,35 +566,6 @@ export interface SyncResult {
   readonly imported: number;
   readonly lastUid?: number | undefined;
   readonly uidValidity?: string | undefined;
-}
-
-/**
- * Convenience factory for SQLite-backed projects.
- */
-export function createSqliteEngine(options: CreateSqliteEngineOptions): MailChatEngine {
-  const store = new SqliteMailChatStore(options.databasePath);
-  return new MailChatEngine({
-    source: options.source,
-    transport: options.transport,
-    rawEmails: store,
-    conversations: store,
-    syncStates: store,
-    localAddresses: options.localAddresses,
-    outboundAccountId: options.outboundAccountId,
-    sentMailbox: options.sentMailbox,
-  });
-}
-
-/**
- * Options for createSqliteEngine.
- */
-export interface CreateSqliteEngineOptions {
-  readonly databasePath: string;
-  readonly source: MailSource;
-  readonly transport: MailTransport;
-  readonly localAddresses: readonly string[];
-  readonly outboundAccountId?: EntityId | undefined;
-  readonly sentMailbox?: string | undefined;
 }
 
 function createRawSentEmailId(messageId: string): EntityId {

@@ -6,7 +6,7 @@ import {
   type OutboundEmail,
   type SendResult,
   createSqliteEngine,
-} from "../packages/core/src/index.js";
+} from "../packages/client/src/index.js";
 
 const env = loadEnv(resolve(".env"));
 const databasePath = required(env, "MAIL_CHAT_DATABASE_PATH");
@@ -110,7 +110,7 @@ function unquote(value: string): string {
 }
 
 async function createSmtpTransport(env: Record<string, string>): Promise<MailTransport> {
-  const { NodemailerMailTransport } = await import("../packages/core/src/index.js");
+  const { NodemailerMailTransport } = await import("../packages/client/src/index.js");
   const servername = env.MAIL_CHAT_SMTP_SERVERNAME ?? env.MAIL_CHAT_SMTP_HOST;
   return new NodemailerMailTransport({
     host: env.MAIL_CHAT_SMTP_CONNECT_HOST ?? required(env, "MAIL_CHAT_SMTP_HOST"),

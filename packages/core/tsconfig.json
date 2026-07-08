@@ -4,13 +4,6 @@
     "rootDir": "src",
     "outDir": "dist"
   },
-  "references": [
-    { "path": "../types" },
-    { "path": "../parser" },
-    { "path": "../conversation" },
-    { "path": "../storage" },
-    { "path": "../smtp" },
-    { "path": "../imap" }
-  ],
+  "references": [{ "path": "../types" }],
   "include": ["src/**/*.ts"]
 }
