@@ -5,6 +5,8 @@ import type {
   FetchNewOptions,
   MailSource,
   MailboxInfo,
+  MailboxMessageState,
+  MailboxRole,
   MailboxState,
   RawEmail,
   WatchHandle,
@@ -18,25 +20,26 @@ export class ImapFlowMailSource implements MailSource {
   private readonly client: ImapFlow;
   public readonly accountId: EntityId;
   public readonly mailbox: string;
+  private readonly mailboxes: readonly string[];
+  private readonly includeSpecialUse: readonly MailboxRole[];
   private readonly readOnly: boolean;
-  private mailboxState: MailboxState | undefined;
+  private currentMailbox: string | undefined;
+  private readonly rawEmailMailboxes = new Map<EntityId, string>();
 
   public constructor(options: ImapMailSourceOptions) {
-    this.client = new ImapFlow(options.connection);
+    this.client = options.clientFactory
+      ? options.clientFactory(options.connection)
+      : new ImapFlow(options.connection);
     this.accountId = options.accountId;
     this.mailbox = options.mailbox ?? "INBOX";
+    this.mailboxes = uniqueMailboxes(options.mailboxes ?? [this.mailbox]);
+    this.includeSpecialUse = options.includeSpecialUse ?? [];
     this.readOnly = options.readOnly ?? true;
   }
 
   public async connect(): Promise<void> {
     await this.client.connect();
-    const mailbox = await this.client.mailboxOpen(this.mailbox, { readOnly: this.readOnly });
-    this.mailboxState = {
-      accountId: this.accountId,
-      mailbox: this.mailbox,
-      uidValidity: mailbox.uidValidity.toString(),
-      uidNext: mailbox.uidNext,
-    };
+    await this.selectMailbox(this.mailbox);
   }
 
   public async disconnect(): Promise<void> {
@@ -44,20 +47,35 @@ export class ImapFlowMailSource implements MailSource {
   }
 
   public async getMailboxState(): Promise<MailboxState> {
-    if (!this.mailboxState) {
-      const mailbox = await this.client.mailboxOpen(this.mailbox, { readOnly: this.readOnly });
-      this.mailboxState = {
-        accountId: this.accountId,
-        mailbox: this.mailbox,
-        uidValidity: mailbox.uidValidity.toString(),
-        uidNext: mailbox.uidNext,
-      };
-    }
+    return this.selectMailbox(this.mailbox);
+  }
 
-    return this.mailboxState;
+  public async getMailboxStates(): Promise<readonly MailboxState[]> {
+    const states: MailboxState[] = [];
+    for (const mailbox of await this.resolveSyncMailboxes()) {
+      states.push(await this.selectMailbox(mailbox));
+    }
+    return states;
+  }
+
+  /**
+   * Always re-selects the mailbox: SELECT/EXAMINE is the only way to get a current uidNext,
+   * and a cached value would make repeated sync passes skip mail that arrived in between.
+   */
+  public async selectMailbox(mailbox: string): Promise<MailboxState> {
+    const openedMailbox = await this.client.mailboxOpen(mailbox, { readOnly: this.readOnly });
+    this.currentMailbox = mailbox;
+    return {
+      accountId: this.accountId,
+      mailbox,
+      uidValidity: openedMailbox.uidValidity.toString(),
+      uidNext: openedMailbox.uidNext,
+    };
   }
 
   public async *fetchNew(options: FetchNewOptions = {}): AsyncIterable<RawEmail> {
+    const mailbox = options.mailbox ?? this.currentMailbox ?? this.mailbox;
+    await this.selectMailbox(mailbox);
     const range = options.afterUid ? `${options.afterUid + 1}:*` : "1:*";
     let fetched = 0;
 
@@ -67,6 +85,7 @@ export class ImapFlowMailSource implements MailSource {
         source: true,
         uid: true,
         envelope: true,
+        flags: true,
       },
       { uid: true },
     )) {
@@ -79,11 +98,15 @@ export class ImapFlowMailSource implements MailSource {
         continue;
       }
 
+      const rawEmailId = stableRawEmailId(this.accountId, mailbox, message.uid);
+      this.rawEmailMailboxes.set(rawEmailId, mailbox);
+
       yield {
-        id: stableRawEmailId(this.accountId, this.mailbox, message.uid),
+        id: rawEmailId,
         accountId: this.accountId,
-        mailbox: this.mailbox,
+        mailbox,
         uid: message.uid,
+        flags: Array.from(message.flags ?? []),
         rfc822: Buffer.from(message.source),
         receivedAt,
       };
@@ -101,6 +124,27 @@ export class ImapFlowMailSource implements MailSource {
       path: mailbox.path,
       specialUse: mailbox.specialUse,
     }));
+  }
+
+  public async *fetchMessageStates(): AsyncIterable<MailboxMessageState> {
+    const mailbox = this.currentMailbox ?? this.mailbox;
+    await this.selectMailbox(mailbox);
+
+    for await (const message of this.client.fetch(
+      "1:*",
+      {
+        uid: true,
+        flags: true,
+      },
+      { uid: true },
+    )) {
+      yield {
+        accountId: this.accountId,
+        mailbox,
+        uid: message.uid,
+        flags: Array.from(message.flags ?? []),
+      };
+    }
   }
 
   public async watch(
@@ -134,8 +178,28 @@ export class ImapFlowMailSource implements MailSource {
   public async markRead(rawEmailId: EntityId): Promise<void> {
     const uid = Number(rawEmailId.split(":").at(-1));
     if (Number.isFinite(uid)) {
+      const mailbox = this.rawEmailMailboxes.get(rawEmailId);
+      if (mailbox) {
+        await this.selectMailbox(mailbox);
+      }
       await this.client.messageFlagsAdd(uid, ["\\Seen"], { uid: true });
     }
+  }
+
+  private async resolveSyncMailboxes(): Promise<readonly string[]> {
+    if (this.includeSpecialUse.length === 0) {
+      return this.mailboxes;
+    }
+
+    const discoveredMailboxes = await this.listMailboxes();
+    const mailboxes = [...this.mailboxes];
+    for (const role of this.includeSpecialUse) {
+      const mailbox = discoveredMailboxes.find((candidate) => mailboxRole(candidate) === role);
+      if (mailbox) {
+        mailboxes.push(mailbox.path);
+      }
+    }
+    return uniqueMailboxes(mailboxes);
   }
 }
 
@@ -145,8 +209,35 @@ export class ImapFlowMailSource implements MailSource {
 export interface ImapMailSourceOptions {
   readonly accountId: EntityId;
   readonly mailbox?: string;
+  readonly mailboxes?: readonly string[];
+  readonly includeSpecialUse?: readonly MailboxRole[];
   readonly readOnly?: boolean;
   readonly connection: ImapFlowOptions;
+  /** Test seam: builds the IMAP client instead of `new ImapFlow(connection)`. */
+  readonly clientFactory?: ((connection: ImapFlowOptions) => ImapFlow) | undefined;
+}
+
+function uniqueMailboxes(mailboxes: readonly string[]): readonly string[] {
+  return [...new Set(mailboxes.length > 0 ? mailboxes : ["INBOX"])];
+}
+
+function mailboxRole(mailbox: MailboxInfo): MailboxRole | undefined {
+  switch (mailbox.specialUse) {
+    case "\\Inbox":
+      return "inbox";
+    case "\\Sent":
+      return "sent";
+    case "\\Archive":
+      return "archive";
+    case "\\Trash":
+      return "trash";
+    case "\\Drafts":
+      return "drafts";
+    case "\\Junk":
+      return "junk";
+    default:
+      return undefined;
+  }
 }
 
 function stableRawEmailId(accountId: EntityId, mailbox: string, uid: number): EntityId {

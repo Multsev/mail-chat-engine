@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import type {
   Chat,
+  ConversationExport,
+  ConversationExportOptions,
   ConversationRepository,
   EmailComposer,
   EmailParser,
@@ -11,8 +13,10 @@ import type {
   MailSource,
   MailTransport,
   MailboxRoleMap,
+  MailboxState,
   Message,
   OutboundEmail,
+  ParsedEmail,
   RawEmail,
   RawEmailRepository,
   ReplyInput,
@@ -21,6 +25,8 @@ import type {
   SendMessageInput,
   SendResult,
   StoredAttachment,
+  SyncMailboxResult,
+  SyncMessageFailure,
   SyncOptions,
   SyncStateRepository,
   Topic,
@@ -28,9 +34,13 @@ import type {
   WatchOptions,
 } from "../../types/src/index.js";
 import { MailChatValidationError, sendMessageInputSchema } from "../../types/src/index.js";
+import { exportChat, exportTopic } from "./conversation-exporter.js";
 import { ConversationIndexer } from "./conversation-indexer.js";
 
+export { exportChat, exportTopic } from "./conversation-exporter.js";
 export { ConversationIndexer, stableId } from "./conversation-indexer.js";
+export type { TopicAssignment } from "./conversation-indexer.js";
+export { createMessagePresentation, normalizeDisplaySubject } from "./message-presentation.js";
 export type * from "../../types/src/index.js";
 
 /**
@@ -46,6 +56,8 @@ export interface MailChatApi {
   forward(input: ForwardInput): Promise<SendResult>;
   markRead(messageId: EntityId): Promise<void>;
   getAttachment(attachmentId: EntityId): Promise<StoredAttachment | undefined>;
+  exportTopic(topicId: EntityId, options: ConversationExportOptions): Promise<ConversationExport>;
+  exportChat(chatId: EntityId, options: ConversationExportOptions): Promise<ConversationExport>;
 }
 
 /**
@@ -63,12 +75,14 @@ export class MailChatEngine implements MailChatApi {
   private readonly localAddresses: readonly string[];
   private readonly outboundAccountId: EntityId;
   private readonly sentMailbox: string;
+  private readonly connectTransportOnConnect: boolean;
   private readonly listeners = new Set<MailChatEventListener>();
   private syncInProgress: Promise<SyncResult> | undefined;
+  private transportConnected = false;
 
   public constructor(dependencies: MailChatEngineDependencies) {
     this.source = dependencies.source;
-    this.transport = dependencies.transport;
+    this.transport = dependencies.transport ?? new ReadOnlyMailTransport();
     this.rawEmails = dependencies.rawEmails;
     this.conversations = dependencies.conversations;
     this.syncStates = dependencies.syncStates;
@@ -78,14 +92,18 @@ export class MailChatEngine implements MailChatApi {
     this.localAddresses = dependencies.localAddresses.map((address) => address.toLowerCase());
     this.outboundAccountId = dependencies.outboundAccountId ?? "outbound";
     this.sentMailbox = dependencies.sentMailbox ?? "Sent";
+    this.connectTransportOnConnect = dependencies.connectTransportOnConnect ?? false;
   }
 
   /**
-   * Connects inbound and outbound transports.
+   * Connects the inbound source. SMTP can stay lazy so read-only clients can start.
    */
   public async connect(): Promise<void> {
     await this.source.connect();
-    await this.transport.connect();
+    if (this.connectTransportOnConnect) {
+      await this.transport.connect();
+      this.transportConnected = true;
+    }
   }
 
   /**
@@ -93,7 +111,10 @@ export class MailChatEngine implements MailChatApi {
    */
   public async disconnect(): Promise<void> {
     await this.source.disconnect();
-    await this.transport.disconnect();
+    if (this.transportConnected) {
+      await this.transport.disconnect();
+      this.transportConnected = false;
+    }
   }
 
   /**
@@ -125,9 +146,65 @@ export class MailChatEngine implements MailChatApi {
   }
 
   private async runSync(options: SyncOptions): Promise<SyncResult> {
+    const mailboxes = await this.resolveSyncMailboxStates(options);
+    const results: SyncMailboxResult[] = [];
+
+    for (const mailboxState of mailboxes) {
+      results.push(await this.syncMailbox(mailboxState, options));
+    }
+
+    const lastMailbox = results.at(-1);
+    return {
+      imported: results.reduce((total, result) => total + result.imported, 0),
+      skipped: results.reduce((total, result) => total + result.skipped, 0),
+      mailboxes: results,
+      lastUid: lastMailbox?.lastUid,
+      uidValidity: lastMailbox?.uidValidity,
+    };
+  }
+
+  private async resolveSyncMailboxStates(options: SyncOptions): Promise<readonly MailboxState[]> {
+    const requestedMailboxes = await this.resolveRequestedMailboxes(options);
+    if (requestedMailboxes.length > 0) {
+      return Promise.all(requestedMailboxes.map((mailbox) => this.getMailboxState(mailbox)));
+    }
+
+    return this.source.getMailboxStates
+      ? this.source.getMailboxStates()
+      : [await this.source.getMailboxState()];
+  }
+
+  private async resolveRequestedMailboxes(options: SyncOptions): Promise<readonly string[]> {
+    const mailboxes = [...(options.mailboxes ?? [])];
+    if (options.includeSpecialUse?.length) {
+      const roles = await this.getMailboxRoles();
+      for (const role of options.includeSpecialUse) {
+        const mailbox = roles[role];
+        if (mailbox) {
+          mailboxes.push(mailbox);
+        }
+      }
+    }
+
+    return [...new Set(mailboxes)];
+  }
+
+  private async getMailboxState(mailbox: string): Promise<MailboxState> {
+    return this.source.selectMailbox
+      ? this.source.selectMailbox(mailbox)
+      : {
+          ...(await this.source.getMailboxState()),
+          mailbox,
+        };
+  }
+
+  private async syncMailbox(
+    mailboxState: MailboxState,
+    options: SyncOptions,
+  ): Promise<SyncMailboxResult> {
     let imported = 0;
+    let skipped = 0;
     let lastUid: number | undefined;
-    const mailboxState = await this.source.getMailboxState();
     const storedState =
       options.useStoredCursor === false
         ? undefined
@@ -143,22 +220,36 @@ export class MailChatEngine implements MailChatApi {
       storedState.lastUid >= mailboxState.uidNext - 1;
 
     if (cursorIsAtMailboxEnd) {
+      await this.reconcileMailboxState(mailboxState.accountId, mailboxState.mailbox);
       return {
+        mailbox: mailboxState.mailbox,
         imported,
+        skipped,
         lastUid: storedState.lastUid,
         uidValidity: mailboxState.uidValidity,
       };
     }
 
+    if (this.source.selectMailbox) {
+      await this.source.selectMailbox(mailboxState.mailbox);
+    }
+
     for await (const rawEmail of this.source.fetchNew({
+      mailbox: mailboxState.mailbox,
       afterUid: canUseStoredCursor ? storedState.lastUid : undefined,
       maxMessages: options.maxMessages,
       since: options.since,
     })) {
-      await this.ingest(rawEmail);
-      imported += 1;
       lastUid = Math.max(lastUid ?? 0, rawEmail.uid);
+      const result = await this.ingestSyncMessage(rawEmail);
+      if (result === "imported") {
+        imported += 1;
+      } else {
+        skipped += 1;
+      }
     }
+
+    await this.reconcileMailboxState(mailboxState.accountId, mailboxState.mailbox);
 
     if (this.syncStates && lastUid !== undefined) {
       await this.syncStates.saveSyncState({
@@ -171,10 +262,50 @@ export class MailChatEngine implements MailChatApi {
     }
 
     return {
+      mailbox: mailboxState.mailbox,
       imported,
+      skipped,
       lastUid,
       uidValidity: mailboxState.uidValidity,
     };
+  }
+
+  private async ingestSyncMessage(rawEmail: RawEmail): Promise<"imported" | "skipped"> {
+    try {
+      await this.ingest(rawEmail);
+      return "imported";
+    } catch (error) {
+      this.emit({
+        type: "sync.message.failed",
+        failure: createSyncMessageFailure(rawEmail, error),
+      });
+      return "skipped";
+    }
+  }
+
+  private async reconcileMailboxState(accountId: EntityId, mailbox: string): Promise<void> {
+    if (!this.source.fetchMessageStates || !this.rawEmails.applyMailboxState) {
+      return;
+    }
+
+    if (this.source.selectMailbox) {
+      await this.source.selectMailbox(mailbox);
+    }
+
+    const messages = [];
+    for await (const message of this.source.fetchMessageStates()) {
+      messages.push(message);
+    }
+
+    const result = await this.rawEmails.applyMailboxState({
+      accountId,
+      mailbox,
+      messages,
+    });
+
+    for (const messageId of result.changedMessageIds) {
+      await this.emitProjectionUpdate(messageId);
+    }
   }
 
   /**
@@ -244,11 +375,41 @@ export class MailChatEngine implements MailChatApi {
   public async ingest(rawEmail: RawEmail): Promise<void> {
     await this.rawEmails.save(rawEmail);
     const parsed = await this.parser.parse(rawEmail);
-    const projection = this.indexer.project(rawEmail, parsed, this.localAddresses);
+    const existingTopic = await this.findExistingTopic(parsed);
+    const projection = this.indexer.project(
+      rawEmail,
+      parsed,
+      this.localAddresses,
+      existingTopic ? { topicId: existingTopic.id, chatId: existingTopic.chatId } : undefined,
+    );
     await this.conversations.upsertProjection(projection);
     this.emit({ type: "message.created", ...projection });
     this.emit({ type: "topic.updated", chat: projection.chat, topic: projection.topic });
     this.emit({ type: "chat.updated", chat: projection.chat });
+  }
+
+  /**
+   * Resolves the topic an email belongs to through its RFC thread headers. Looking up the
+   * message's own Message-ID as well keeps threading stable when a thread start arrives
+   * after replies that already reference it.
+   */
+  private async findExistingTopic(parsed: ParsedEmail): Promise<Topic | undefined> {
+    if (!this.conversations.findTopicByMessageHeaderIds) {
+      return undefined;
+    }
+
+    const headerIds = [
+      ...new Set(
+        [parsed.messageId, parsed.inReplyTo, ...parsed.references].filter((id): id is string =>
+          Boolean(id),
+        ),
+      ),
+    ];
+    if (headerIds.length === 0) {
+      return undefined;
+    }
+
+    return this.conversations.findTopicByMessageHeaderIds(headerIds);
   }
 
   /**
@@ -284,6 +445,50 @@ export class MailChatEngine implements MailChatApi {
    */
   public async listMessages(topicId: EntityId): Promise<readonly Message[]> {
     return this.conversations.listMessages(topicId);
+  }
+
+  public async exportTopic(
+    topicId: EntityId,
+    options: ConversationExportOptions,
+  ): Promise<ConversationExport> {
+    const topic = await this.conversations.getTopic(topicId);
+    if (!topic) {
+      throw new Error(`Topic ${topicId} was not found`);
+    }
+
+    return exportTopic(
+      {
+        chat: await this.conversations.getChat(topic.chatId),
+        topic,
+        messages: await this.conversations.listMessages(topicId),
+      },
+      options,
+    );
+  }
+
+  public async exportChat(
+    chatId: EntityId,
+    options: ConversationExportOptions,
+  ): Promise<ConversationExport> {
+    const chat = await this.conversations.getChat(chatId);
+    if (!chat) {
+      throw new Error(`Chat ${chatId} was not found`);
+    }
+
+    const topics = await this.conversations.listTopics(chatId);
+    return exportChat(
+      {
+        chat,
+        topics: await Promise.all(
+          topics.map(async (topic) => ({
+            chat,
+            topic,
+            messages: await this.conversations.listMessages(topic.id),
+          })),
+        ),
+      },
+      options,
+    );
   }
 
   /**
@@ -428,7 +633,17 @@ export class MailChatEngine implements MailChatApi {
     const message = await this.findMessageById(messageId);
     await this.conversations.markRead(messageId);
     await this.source.markRead(message.rawEmailId);
-    const updated = await this.findMessageById(messageId);
+    await this.emitProjectionUpdate(messageId);
+  }
+
+  private async emitProjectionUpdate(messageId: EntityId): Promise<void> {
+    let updated: Message;
+    try {
+      updated = await this.findMessageById(messageId);
+    } catch {
+      return;
+    }
+
     const topic = await this.conversations.getTopic(updated.topicId);
     const chats = await this.conversations.listChats();
     const chat = topic ? chats.find((item) => item.id === topic.chatId) : undefined;
@@ -492,6 +707,10 @@ export class MailChatEngine implements MailChatApi {
     const rawEmail = await this.composeRawSentEmail(message);
     let result: SendResult;
     try {
+      if (!this.transportConnected) {
+        await this.transport.connect();
+        this.transportConnected = true;
+      }
       result = await this.transport.send(message);
     } catch (error) {
       this.emit({
@@ -543,7 +762,7 @@ export class MailChatEngine implements MailChatApi {
  */
 export interface MailChatEngineDependencies {
   readonly source: MailSource;
-  readonly transport: MailTransport;
+  readonly transport?: MailTransport | undefined;
   readonly rawEmails: RawEmailRepository;
   readonly conversations: ConversationRepository;
   readonly syncStates?: SyncStateRepository | undefined;
@@ -553,19 +772,45 @@ export interface MailChatEngineDependencies {
   readonly indexer?: ConversationIndexer | undefined;
   readonly outboundAccountId?: EntityId | undefined;
   readonly sentMailbox?: string | undefined;
+  readonly connectTransportOnConnect?: boolean | undefined;
 }
 
 type MutableMailboxRoleMap = {
   -readonly [Key in keyof MailboxRoleMap]: MailboxRoleMap[Key];
 };
 
+class ReadOnlyMailTransport implements MailTransport {
+  public async connect(): Promise<void> {
+    throw new Error("SMTP transport is not configured");
+  }
+
+  public async disconnect(): Promise<void> {}
+
+  public async send(): Promise<SendResult> {
+    throw new Error("SMTP transport is not configured");
+  }
+}
+
 /**
  * Result of a sync pass.
  */
 export interface SyncResult {
   readonly imported: number;
+  readonly skipped: number;
+  readonly mailboxes: readonly SyncMailboxResult[];
   readonly lastUid?: number | undefined;
   readonly uidValidity?: string | undefined;
+}
+
+function createSyncMessageFailure(rawEmail: RawEmail, error: unknown): SyncMessageFailure {
+  return {
+    rawEmailId: rawEmail.id,
+    accountId: rawEmail.accountId,
+    mailbox: rawEmail.mailbox,
+    uid: rawEmail.uid,
+    failedAt: new Date(),
+    reason: error instanceof Error ? error.message : "Unknown message sync failure",
+  };
 }
 
 function createRawSentEmailId(messageId: string): EntityId {

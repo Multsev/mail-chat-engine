@@ -2,6 +2,8 @@ import { type IncomingMessage, type Server, type ServerResponse, createServer } 
 import type { Duplex } from "node:stream";
 import type { MailChatApi } from "../../core/src/index.js";
 import type {
+  ConversationExport,
+  ConversationExportOptions,
   EntityId,
   ForwardInput,
   MailChatEvent,
@@ -42,6 +44,7 @@ export interface MailChatHttpResponse {
   readonly status: number;
   readonly body?: unknown;
   readonly headers?: Record<string, string> | undefined;
+  readonly rawBody?: string | Buffer | undefined;
 }
 
 export interface MailChatApiError {
@@ -111,6 +114,26 @@ export class MailChatHttpApi implements MailChatServerPort {
     const topicMessages = matchPath(request.path, /^\/topics\/([^/]+)\/messages$/);
     if (request.method === "GET" && topicMessages) {
       return ok(await this.engine.listMessages(decodeId(topicMessages[1])));
+    }
+
+    const topicExport = matchPath(request.path, /^\/topics\/([^/]+)\/export\.(md|json)$/);
+    if (request.method === "GET" && topicExport) {
+      return exportResponse(
+        await this.engine.exportTopic(
+          decodeId(topicExport[1]),
+          exportOptions(topicExport[2], request.query),
+        ),
+      );
+    }
+
+    const chatExport = matchPath(request.path, /^\/chats\/([^/]+)\/export\.(md|json)$/);
+    if (request.method === "GET" && chatExport) {
+      return exportResponse(
+        await this.engine.exportChat(
+          decodeId(chatExport[1]),
+          exportOptions(chatExport[2], request.query),
+        ),
+      );
     }
 
     if (request.method === "POST" && request.path === "/messages") {
@@ -229,15 +252,34 @@ export function streamSseEvents(api: MailChatHttpApi, response: ServerResponse):
 
 export function writeJsonResponse(response: ServerResponse, result: MailChatHttpResponse): void {
   response.statusCode = result.status;
-  response.setHeader("content-type", "application/json; charset=utf-8");
+  response.setHeader(
+    "content-type",
+    result.headers?.["content-type"] ?? "application/json; charset=utf-8",
+  );
   for (const [name, value] of Object.entries({ ...corsHeaders(), ...result.headers })) {
     response.setHeader(name, value);
+  }
+  if (result.rawBody !== undefined) {
+    response.end(result.rawBody);
+    return;
   }
   response.end(result.body === undefined ? "" : JSON.stringify(result.body));
 }
 
 function ok(body: unknown): MailChatHttpResponse {
   return { status: 200, body, headers: corsHeaders() };
+}
+
+function exportResponse(artifact: ConversationExport): MailChatHttpResponse {
+  return {
+    status: 200,
+    rawBody: artifact.content,
+    headers: {
+      ...corsHeaders(),
+      "content-type": artifact.contentType,
+      "content-disposition": `attachment; filename="${escapeFilename(artifact.filename)}"`,
+    },
+  };
 }
 
 function apiError(
@@ -265,6 +307,25 @@ function matchPath(path: string, pattern: RegExp): RegExpMatchArray | undefined 
 
 function decodeId(value: string | undefined): EntityId {
   return decodeURIComponent(value ?? "");
+}
+
+function exportOptions(
+  extension: string | undefined,
+  query: Record<string, string | undefined> | undefined,
+): ConversationExportOptions {
+  return {
+    format: extension === "json" ? "json" : "markdown",
+    includeHiddenParts: parseBoolean(query?.includeHiddenParts),
+    includeRawBody: parseBoolean(query?.includeRawBody),
+  };
+}
+
+function parseBoolean(value: string | undefined): boolean {
+  return value === "true" || value === "1";
+}
+
+function escapeFilename(value: string): string {
+  return value.replace(/["\\]/g, "_");
 }
 
 function errorMessage(error: unknown): string {

@@ -92,6 +92,14 @@ export class MailChatHttpClient {
     return this.post("/search", query);
   }
 
+  public exportTopic(topicId: EntityId, format: "md" | "json"): Promise<string> {
+    return this.getText(`/topics/${encodeURIComponent(topicId)}/export.${format}`);
+  }
+
+  public exportChat(chatId: EntityId, format: "md" | "json"): Promise<string> {
+    return this.getText(`/chats/${encodeURIComponent(chatId)}/export.${format}`);
+  }
+
   public subscribe(onEvent: (event: MailChatEvent) => void): MailChatEventSubscription {
     if (!this.eventSourceFactory) {
       throw new Error("MailChatHttpClient requires eventSourceFactory to subscribe to events");
@@ -102,6 +110,18 @@ export class MailChatHttpClient {
 
   private get<T>(path: string): Promise<T> {
     return this.request<T>("GET", path);
+  }
+
+  private async getText(path: string): Promise<string> {
+    const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+      method: "GET",
+      headers: this.headers,
+    });
+    if (!response.ok) {
+      const payload = (await response.json()) as MailChatApiError;
+      throw new MailChatHttpClientError(response.status, payload);
+    }
+    return response.text();
   }
 
   private post<T>(path: string, body: unknown): Promise<T> {

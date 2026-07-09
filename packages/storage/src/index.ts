@@ -1,3 +1,5 @@
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import Database from "better-sqlite3";
 import type {
   Attachment,
@@ -5,7 +7,10 @@ import type {
   ConversationProjection,
   ConversationRepository,
   EntityId,
+  MailboxMessageStateBatch,
+  MailboxStateChangeResult,
   Message,
+  MessagePresentation,
   Participant,
   RawEmail,
   RawEmailRepository,
@@ -22,9 +27,17 @@ export class SqliteMailChatStore
   implements RawEmailRepository, ConversationRepository, SyncStateRepository
 {
   private readonly database: Database.Database;
+  private readonly attachmentBlobDirectory: string | undefined;
+  private readonly attachmentInlineLimitBytes: number;
 
-  public constructor(filename: string) {
+  public constructor(filename: string, options: SqliteMailChatStoreOptions = {}) {
     this.database = new Database(filename);
+    this.attachmentBlobDirectory = options.attachmentBlobDirectory;
+    this.attachmentInlineLimitBytes =
+      options.attachmentInlineLimitBytes ?? Number.POSITIVE_INFINITY;
+    if (this.attachmentBlobDirectory && !existsSync(this.attachmentBlobDirectory)) {
+      mkdirSync(this.attachmentBlobDirectory, { recursive: true });
+    }
     this.database.pragma("journal_mode = WAL");
     this.database.pragma("foreign_keys = ON");
     this.migrate();
@@ -34,13 +47,15 @@ export class SqliteMailChatStore
     this.database
       .prepare(
         `insert or replace into raw_emails
-        (id, account_id, mailbox, uid, rfc822, received_at)
-        values (@id, @accountId, @mailbox, @uid, @rfc822, @receivedAt)`,
+        (id, account_id, mailbox, uid, rfc822, received_at, flags, deleted)
+        values (@id, @accountId, @mailbox, @uid, @rfc822, @receivedAt, @flags, @deleted)`,
       )
       .run({
         ...rawEmail,
         accountId: rawEmail.accountId,
         receivedAt: rawEmail.receivedAt.toISOString(),
+        flags: JSON.stringify(rawEmail.flags ?? []),
+        deleted: rawEmail.deleted ? 1 : 0,
       });
   }
 
@@ -81,27 +96,117 @@ export class SqliteMailChatStore
       });
   }
 
+  public async applyMailboxState(
+    state: MailboxMessageStateBatch,
+  ): Promise<MailboxStateChangeResult> {
+    const reconcile = this.database.transaction(() => {
+      const changedMessageIds = new Set<EntityId>();
+      const changedTopicIds = new Set<EntityId>();
+      const changedChatIds = new Set<EntityId>();
+      const remoteByUid = new Map(state.messages.map((message) => [message.uid, message]));
+      const rows = this.database
+        .prepare(
+          `select raw_emails.id, raw_emails.uid, raw_emails.flags, raw_emails.deleted,
+          messages.id as message_id, messages.topic_id, messages.chat_id, messages.read,
+          messages.direction
+          from raw_emails
+          left join messages on messages.raw_email_id = raw_emails.id
+          where raw_emails.account_id = ? and raw_emails.mailbox = ?`,
+        )
+        .all(state.accountId, state.mailbox) as MailboxStateProjectionRow[];
+
+      for (const row of rows) {
+        const remote = remoteByUid.get(row.uid);
+        const flags: readonly string[] = remote?.flags ?? (JSON.parse(row.flags) as string[]);
+        const deleted = remote ? Boolean(remote.deleted) : true;
+        const read =
+          row.direction === "outgoing" || flags.some((flag) => flag.toLowerCase() === "\\seen")
+            ? 1
+            : 0;
+        const flagsChanged = JSON.stringify(flags) !== row.flags;
+        const deletedChanged = (deleted ? 1 : 0) !== row.deleted;
+        const readChanged = row.message_id ? read !== row.read : false;
+
+        if (!flagsChanged && !deletedChanged && !readChanged) {
+          continue;
+        }
+
+        this.database
+          .prepare("update raw_emails set flags = ?, deleted = ? where id = ?")
+          .run(JSON.stringify(flags), deleted ? 1 : 0, row.id);
+
+        if (row.message_id) {
+          this.database
+            .prepare("update messages set read = ? where id = ?")
+            .run(read, row.message_id);
+          changedMessageIds.add(row.message_id);
+          changedTopicIds.add(row.topic_id);
+          changedChatIds.add(row.chat_id);
+        }
+      }
+
+      for (const topicId of changedTopicIds) {
+        this.recalculateTopic(topicId);
+      }
+      for (const chatId of changedChatIds) {
+        this.recalculateChat(chatId);
+      }
+
+      return {
+        changedMessageIds: [...changedMessageIds],
+        changedTopicIds: [...changedTopicIds],
+        changedChatIds: [...changedChatIds],
+      };
+    });
+
+    return reconcile();
+  }
+
+  public async findTopicByMessageHeaderIds(
+    headerMessageIds: readonly string[],
+  ): Promise<Topic | undefined> {
+    if (headerMessageIds.length === 0) {
+      return undefined;
+    }
+
+    const placeholders = headerMessageIds.map(() => "?").join(", ");
+    const row = this.database
+      .prepare(
+        `select topics.* from topics
+        join topic_message_refs on topic_message_refs.topic_id = topics.id
+        where topic_message_refs.header_message_id in (${placeholders})
+        order by topics.last_message_at desc
+        limit 1`,
+      )
+      .get(...headerMessageIds) as TopicRow | undefined;
+    return row ? toTopic(row) : undefined;
+  }
+
   public async upsertProjection(projection: ConversationProjection): Promise<void> {
     const write = this.database.transaction(() => {
       this.upsertChat(projection.chat);
       this.upsertTopic(projection.topic);
       this.upsertMessage(projection.message);
+      this.registerTopicMessageRefs(projection.topic.id, projection.message);
       this.database
         .prepare("delete from attachments where message_id = ?")
         .run(projection.message.id);
 
       for (const attachment of projection.attachments) {
+        const storedContent = this.storeAttachmentContent(attachment);
         this.database
           .prepare(
             `insert or replace into attachments
-            (id, message_id, filename, content_type, size, content_id, content)
-            values (@id, @messageId, @filename, @contentType, @size, @contentId, @content)`,
+            (id, message_id, filename, content_type, size, content_id, content, storage_path)
+            values (@id, @messageId, @filename, @contentType, @size, @contentId, @content, @storagePath)`,
           )
           .run({
             ...attachment,
             messageId: attachment.messageId,
             contentType: attachment.contentType,
             contentId: attachment.contentId ?? null,
+            content: storedContent.content,
+            storagePath: storedContent.storagePath,
           });
       }
 
@@ -142,7 +247,12 @@ export class SqliteMailChatStore
 
   public async listMessages(topicId: EntityId): Promise<readonly Message[]> {
     const rows = this.database
-      .prepare("select * from messages where topic_id = ? order by sent_at asc")
+      .prepare(
+        `select messages.* from messages
+        join raw_emails on raw_emails.id = messages.raw_email_id
+        where messages.topic_id = ? and raw_emails.deleted = 0
+        order by messages.sent_at asc`,
+      )
       .all(topicId) as MessageRow[];
     return rows.map((row) => toMessage(row, this.listAttachmentMetadata(row.id)));
   }
@@ -189,6 +299,8 @@ export class SqliteMailChatStore
         uid integer not null,
         rfc822 blob not null,
         received_at text not null,
+        flags text not null default '[]',
+        deleted integer not null default 0,
         unique(account_id, mailbox, uid)
       );
 
@@ -231,12 +343,15 @@ export class SqliteMailChatStore
         subject text not null,
         body_text text not null,
         body_html text,
+        display text,
         sent_at text not null,
         read integer not null,
         delivery text,
         header_message_id text not null,
         header_in_reply_to text,
-        header_references text not null
+        header_references text not null,
+        header_thread_index text,
+        header_thread_topic text
       );
 
       create table if not exists attachments (
@@ -246,24 +361,116 @@ export class SqliteMailChatStore
         content_type text not null,
         size integer not null,
         content_id text,
-        content blob not null
+        content blob not null,
+        storage_path text
       );
+
+      create table if not exists topic_message_refs (
+        header_message_id text not null,
+        topic_id text not null references topics(id) on delete cascade,
+        primary key (header_message_id, topic_id)
+      );
+
+      create index if not exists idx_topic_message_refs_topic
+        on topic_message_refs(topic_id);
     `);
+    this.addColumnIfMissing("raw_emails", "flags", "text not null default '[]'");
+    this.addColumnIfMissing("raw_emails", "deleted", "integer not null default 0");
+    this.addColumnIfMissing("messages", "display", "text");
     this.addColumnIfMissing("messages", "delivery", "text");
+    this.addColumnIfMissing("messages", "header_thread_index", "text");
+    this.addColumnIfMissing("messages", "header_thread_topic", "text");
+    this.addColumnIfMissing("attachments", "storage_path", "text");
+    this.backfillTopicMessageRefs();
+  }
+
+  /**
+   * Populates the thread-header lookup table for databases created before it existed.
+   */
+  private backfillTopicMessageRefs(): void {
+    const hasRefs = this.database
+      .prepare("select 1 from topic_message_refs limit 1")
+      .get() as unknown;
+    if (hasRefs) {
+      return;
+    }
+
+    const rows = this.database
+      .prepare(
+        "select topic_id, header_message_id, header_in_reply_to, header_references from messages",
+      )
+      .all() as Array<
+      Pick<MessageRow, "topic_id" | "header_message_id" | "header_in_reply_to"> & {
+        readonly header_references: string;
+      }
+    >;
+
+    for (const row of rows) {
+      this.registerTopicMessageRefs(row.topic_id, {
+        headers: {
+          messageId: row.header_message_id,
+          inReplyTo: row.header_in_reply_to ?? undefined,
+          references: JSON.parse(row.header_references) as string[],
+        },
+      });
+    }
+  }
+
+  private registerTopicMessageRefs(topicId: EntityId, message: Pick<Message, "headers">): void {
+    const headerIds = new Set(
+      [message.headers.messageId, message.headers.inReplyTo, ...message.headers.references].filter(
+        (id): id is string => Boolean(id),
+      ),
+    );
+
+    const insert = this.database.prepare(
+      "insert or ignore into topic_message_refs (header_message_id, topic_id) values (?, ?)",
+    );
+    for (const headerId of headerIds) {
+      insert.run(headerId, topicId);
+    }
+  }
+
+  private storeAttachmentContent(attachment: StoredAttachment): {
+    readonly content: Buffer;
+    readonly storagePath: string | null;
+  } {
+    if (
+      !this.attachmentBlobDirectory ||
+      attachment.content.byteLength <= this.attachmentInlineLimitBytes
+    ) {
+      return { content: attachment.content, storagePath: null };
+    }
+
+    const storagePath = join(this.attachmentBlobDirectory, `${attachment.id}.blob`);
+    writeFileSync(storagePath, attachment.content);
+    return { content: Buffer.alloc(0), storagePath };
   }
 
   private upsertChat(chat: Chat): void {
+    const existing = this.database.prepare("select * from chats where id = ?").get(chat.id) as
+      | ChatRow
+      | undefined;
+    const participants = existing
+      ? mergeParticipants(toChat(existing).participants, chat.participants)
+      : chat.participants;
     this.database
       .prepare(
-        `insert or replace into chats
+        `insert into chats
         (id, title, kind, participants, last_message_at, unread_count)
-        values (@id, @title, @kind, @participants, @lastMessageAt, @unreadCount)`,
+        values (@id, @title, @kind, @participants, @lastMessageAt, @unreadCount)
+        on conflict(id) do update set
+          title = excluded.title,
+          kind = excluded.kind,
+          participants = excluded.participants,
+          last_message_at = excluded.last_message_at,
+          unread_count = excluded.unread_count`,
       )
       .run({
         id: chat.id,
-        title: chat.title,
+        title: participants.map(participantTitle).join(", "),
         kind: chat.kind,
-        participants: JSON.stringify(chat.participants),
+        participants: JSON.stringify(participants),
         lastMessageAt: chat.lastMessageAt.toISOString(),
         unreadCount: chat.unreadCount,
       });
@@ -272,9 +479,15 @@ export class SqliteMailChatStore
   private upsertTopic(topic: Topic): void {
     this.database
       .prepare(
-        `insert or replace into topics
+        `insert into topics
         (id, chat_id, subject, message_count, last_message_at, unread_count)
-        values (@id, @chatId, @subject, @messageCount, @lastMessageAt, @unreadCount)`,
+        values (@id, @chatId, @subject, @messageCount, @lastMessageAt, @unreadCount)
+        on conflict(id) do update set
+          chat_id = excluded.chat_id,
+          subject = excluded.subject,
+          message_count = excluded.message_count,
+          last_message_at = excluded.last_message_at,
+          unread_count = excluded.unread_count`,
       )
       .run({
         id: topic.id,
@@ -295,19 +508,29 @@ export class SqliteMailChatStore
       throw new Error(`Cannot store message ${message.id}: topic ${message.topicId} is missing`);
     }
 
-    const existing = this.database
-      .prepare("select read from messages where id = ?")
-      .get(message.id) as Pick<MessageRow, "read"> | undefined;
+    // Source flags only describe incoming mail; outgoing messages have no remote \Seen flag
+    // and must stay read so sending never inflates unread counters.
+    const rawEmail =
+      message.direction === "incoming"
+        ? (this.database
+            .prepare("select flags from raw_emails where id = ?")
+            .get(message.rawEmailId) as Pick<RawEmailRow, "flags"> | undefined)
+        : undefined;
+    const readFromFlags = rawEmail
+      ? (JSON.parse(rawEmail.flags) as string[]).some((flag) => flag.toLowerCase() === "\\seen")
+      : message.read;
 
     this.database
       .prepare(
         `insert or replace into messages
         (id, topic_id, chat_id, raw_email_id, direction, from_participant, to_participants,
-        cc_participants, subject, body_text, body_html, sent_at, read, delivery, header_message_id,
-        header_in_reply_to, header_references)
+        cc_participants, subject, body_text, body_html, display, sent_at, read, delivery,
+        header_message_id, header_in_reply_to, header_references, header_thread_index,
+        header_thread_topic)
         values (@id, @topicId, @chatId, @rawEmailId, @direction, @fromParticipant, @toParticipants,
-        @ccParticipants, @subject, @bodyText, @bodyHtml, @sentAt, @read, @delivery, @headerMessageId,
-        @headerInReplyTo, @headerReferences)`,
+        @ccParticipants, @subject, @bodyText, @bodyHtml, @display, @sentAt, @read, @delivery,
+        @headerMessageId, @headerInReplyTo, @headerReferences, @headerThreadIndex,
+        @headerThreadTopic)`,
       )
       .run({
         id: message.id,
@@ -321,12 +544,15 @@ export class SqliteMailChatStore
         subject: message.subject,
         bodyText: message.body.text,
         bodyHtml: message.body.html ?? null,
+        display: message.display ? JSON.stringify(message.display) : null,
         sentAt: message.sentAt.toISOString(),
-        read: existing?.read ?? (message.read ? 1 : 0),
+        read: readFromFlags ? 1 : 0,
         delivery: JSON.stringify(message.delivery),
         headerMessageId: message.headers.messageId,
         headerInReplyTo: message.headers.inReplyTo ?? null,
         headerReferences: JSON.stringify(message.headers.references),
+        headerThreadIndex: message.headers.threadIndex ?? null,
+        headerThreadTopic: message.headers.threadTopic ?? null,
       });
   }
 
@@ -334,11 +560,18 @@ export class SqliteMailChatStore
     const aggregate = this.database
       .prepare(
         `select count(*) as message_count,
-        coalesce(sum(case when read = 0 then 1 else 0 end), 0) as unread_count,
-        max(sent_at) as last_message_at
-        from messages where topic_id = ?`,
+        coalesce(sum(case when messages.read = 0 then 1 else 0 end), 0) as unread_count,
+        max(messages.sent_at) as last_message_at
+        from messages
+        join raw_emails on raw_emails.id = messages.raw_email_id
+        where messages.topic_id = ? and raw_emails.deleted = 0`,
       )
       .get(topicId) as TopicAggregateRow;
+
+    if (aggregate.message_count === 0) {
+      this.database.prepare("delete from topics where id = ?").run(topicId);
+      return;
+    }
 
     this.database
       .prepare(
@@ -360,11 +593,18 @@ export class SqliteMailChatStore
     const aggregate = this.database
       .prepare(
         `select count(*) as message_count,
-        coalesce(sum(case when read = 0 then 1 else 0 end), 0) as unread_count,
-        max(sent_at) as last_message_at
-        from messages where chat_id = ?`,
+        coalesce(sum(case when messages.read = 0 then 1 else 0 end), 0) as unread_count,
+        max(messages.sent_at) as last_message_at
+        from messages
+        join raw_emails on raw_emails.id = messages.raw_email_id
+        where messages.chat_id = ? and raw_emails.deleted = 0`,
       )
       .get(chatId) as TopicAggregateRow;
+
+    if (aggregate.message_count === 0) {
+      this.database.prepare("delete from chats where id = ?").run(chatId);
+      return;
+    }
 
     this.database
       .prepare(
@@ -397,6 +637,11 @@ export class SqliteMailChatStore
   }
 }
 
+export interface SqliteMailChatStoreOptions {
+  readonly attachmentBlobDirectory?: string | undefined;
+  readonly attachmentInlineLimitBytes?: number | undefined;
+}
+
 interface RawEmailRow {
   readonly id: string;
   readonly account_id: string;
@@ -404,6 +649,20 @@ interface RawEmailRow {
   readonly uid: number;
   readonly rfc822: Buffer;
   readonly received_at: string;
+  readonly flags: string;
+  readonly deleted: 0 | 1;
+}
+
+interface MailboxStateProjectionRow {
+  readonly id: string;
+  readonly uid: number;
+  readonly flags: string;
+  readonly deleted: 0 | 1;
+  readonly message_id: string | null;
+  readonly topic_id: string;
+  readonly chat_id: string;
+  readonly read: 0 | 1;
+  readonly direction: "incoming" | "outgoing" | null;
 }
 
 interface ChatRow {
@@ -444,12 +703,15 @@ interface MessageRow {
   readonly subject: string;
   readonly body_text: string;
   readonly body_html: string | null;
+  readonly display: string | null;
   readonly sent_at: string;
   readonly read: 0 | 1;
   readonly delivery: string | null;
   readonly header_message_id: string;
   readonly header_in_reply_to: string | null;
   readonly header_references: string;
+  readonly header_thread_index: string | null;
+  readonly header_thread_topic: string | null;
 }
 
 interface AttachmentRow {
@@ -460,12 +722,31 @@ interface AttachmentRow {
   readonly size: number;
   readonly content_id: string | null;
   readonly content: Buffer;
+  readonly storage_path: string | null;
 }
 
 interface TopicAggregateRow {
   readonly message_count: number;
   readonly unread_count: number;
   readonly last_message_at: string;
+}
+
+function mergeParticipants(
+  existing: readonly Participant[],
+  incoming: readonly Participant[],
+): readonly Participant[] {
+  const participants = new Map<string, Participant>();
+  for (const participant of [...existing, ...incoming]) {
+    participants.set(participant.email.toLowerCase(), {
+      ...participant,
+      email: participant.email.toLowerCase(),
+    });
+  }
+  return [...participants.values()].sort((left, right) => left.email.localeCompare(right.email));
+}
+
+function participantTitle(participant: Participant): string {
+  return participant.name ?? participant.email;
 }
 
 function toRawEmail(row: RawEmailRow): RawEmail {
@@ -476,6 +757,8 @@ function toRawEmail(row: RawEmailRow): RawEmail {
     uid: row.uid,
     rfc822: row.rfc822,
     receivedAt: new Date(row.received_at),
+    flags: JSON.parse(row.flags) as string[],
+    deleted: row.deleted === 1,
   };
 }
 
@@ -525,6 +808,7 @@ function toMessage(row: MessageRow, attachments: readonly Attachment[]): Message
       text: row.body_text,
       html: row.body_html ?? undefined,
     },
+    display: row.display ? toMessagePresentation(row.display) : undefined,
     attachments,
     sentAt: new Date(row.sent_at),
     read: row.read === 1,
@@ -537,6 +821,25 @@ function toMessage(row: MessageRow, attachments: readonly Attachment[]): Message
       messageId: row.header_message_id,
       inReplyTo: row.header_in_reply_to ?? undefined,
       references: JSON.parse(row.header_references) as string[],
+      threadIndex: row.header_thread_index ?? undefined,
+      threadTopic: row.header_thread_topic ?? undefined,
+    },
+  };
+}
+
+function toMessagePresentation(value: string): MessagePresentation {
+  const parsed = JSON.parse(value) as MessagePresentation & {
+    readonly forwarded?: { readonly sentAt?: string | Date | undefined } | undefined;
+  };
+  if (!parsed.forwarded?.sentAt || parsed.forwarded.sentAt instanceof Date) {
+    return parsed;
+  }
+
+  return {
+    ...parsed,
+    forwarded: {
+      ...parsed.forwarded,
+      sentAt: new Date(parsed.forwarded.sentAt),
     },
   };
 }
@@ -555,6 +858,6 @@ function toAttachment(row: AttachmentRow): Attachment {
 function toStoredAttachment(row: AttachmentRow): StoredAttachment {
   return {
     ...toAttachment(row),
-    content: row.content,
+    content: row.storage_path ? readFileSync(row.storage_path) : row.content,
   };
 }

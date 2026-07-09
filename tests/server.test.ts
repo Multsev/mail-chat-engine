@@ -38,6 +38,26 @@ describe("MailChatHttpApi", () => {
     });
   });
 
+  test("returns topic exports as downloadable artifacts", async () => {
+    const api = new MailChatHttpApi(new FakeEngine());
+
+    const markdown = await api.handleHttp({
+      method: "GET",
+      path: "/topics/topic-id/export.md",
+    });
+    const json = await api.handleHttp({
+      method: "GET",
+      path: "/topics/topic-id/export.json",
+    });
+
+    expect(markdown.status).toBe(200);
+    expect(markdown.rawBody).toContain("# Exported topic");
+    expect(markdown.headers?.["content-type"]).toContain("text/markdown");
+    expect(json.status).toBe(200);
+    expect(json.rawBody).toContain('"type": "topic"');
+    expect(json.headers?.["content-type"]).toContain("application/json");
+  });
+
   test("streams real-time events as SSE", () => {
     const engine = new FakeEngine();
     const api = new MailChatHttpApi(engine);
@@ -116,6 +136,48 @@ class FakeEngine {
 
   public async search(): Promise<{ readonly messages: readonly [] }> {
     return { messages: [] };
+  }
+
+  public async exportTopic(
+    _topicId: string,
+    options: { readonly format: "markdown" | "json" },
+  ): Promise<{
+    readonly filename: string;
+    readonly contentType: string;
+    readonly content: string;
+  }> {
+    return options.format === "json"
+      ? {
+          filename: "topic.json",
+          contentType: "application/json; charset=utf-8",
+          content: '{\n  "type": "topic"\n}\n',
+        }
+      : {
+          filename: "topic.md",
+          contentType: "text/markdown; charset=utf-8",
+          content: "# Exported topic\n",
+        };
+  }
+
+  public async exportChat(
+    _chatId: string,
+    options: { readonly format: "markdown" | "json" },
+  ): Promise<{
+    readonly filename: string;
+    readonly contentType: string;
+    readonly content: string;
+  }> {
+    return options.format === "json"
+      ? {
+          filename: "chat.json",
+          contentType: "application/json; charset=utf-8",
+          content: '{\n  "type": "chat"\n}\n',
+        }
+      : {
+          filename: "chat.md",
+          contentType: "text/markdown; charset=utf-8",
+          content: "# Exported chat\n",
+        };
   }
 
   public async markRead(): Promise<void> {}

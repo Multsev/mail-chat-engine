@@ -40,6 +40,9 @@ export class MailparserEmailParser implements EmailParser {
       attachments: parsed.attachments.map(toParsedAttachment),
       inReplyTo: parsed.inReplyTo ?? undefined,
       references: normalizeReferences(parsed.references),
+      threadIndex: headerValue(parsed.headers.get("thread-index")),
+      threadTopic: headerValue(parsed.headers.get("thread-topic")),
+      deliveryStatus: parseDeliveryStatus(rawEmail.rfc822),
     };
   }
 }
@@ -105,6 +108,7 @@ export class EmlFileMailSource implements MailSource {
         accountId: this.accountId,
         mailbox: this.mailbox,
         uid,
+        flags: [],
         rfc822,
         receivedAt: new Date(0),
       };
@@ -161,6 +165,63 @@ function normalizeReferences(references: string[] | string | undefined): readonl
   }
 
   return Array.isArray(references) ? references : references.split(/\s+/).filter(Boolean);
+}
+
+function headerValue(value: unknown): string | undefined {
+  if (typeof value === "string") {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.find((item): item is string => typeof item === "string");
+  }
+  return undefined;
+}
+
+function parseDeliveryStatus(rfc822: Buffer):
+  | {
+      readonly finalRecipient?: string | undefined;
+      readonly action?: string | undefined;
+      readonly status?: string | undefined;
+      readonly diagnosticCode?: string | undefined;
+    }
+  | undefined {
+  const text = rfc822.toString("utf8");
+  const deliveryStatusSection = deliveryStatusSections(text)[0] ?? text;
+  const fields = {
+    finalRecipient: matchHeader(deliveryStatusSection, "Final-Recipient"),
+    action: matchHeader(deliveryStatusSection, "Action"),
+    status: matchHeader(deliveryStatusSection, "Status"),
+    diagnosticCode: matchHeader(deliveryStatusSection, "Diagnostic-Code"),
+  };
+
+  return Object.values(fields).some(Boolean) ? fields : undefined;
+}
+
+function deliveryStatusSections(text: string): readonly string[] {
+  const sections: string[] = [];
+
+  for (const part of text.split(/\r?\n--[^\r\n]+(?:--)?\r?\n/g)) {
+    const separator = part.search(/\r?\n\r?\n/);
+    if (separator === -1) {
+      continue;
+    }
+
+    const headers = part.slice(0, separator);
+    if (!/content-type:\s*message\/delivery-status\b/i.test(headers)) {
+      continue;
+    }
+
+    sections.push(part.slice(separator).trim());
+  }
+
+  return sections;
+}
+
+function matchHeader(text: string, name: string): string | undefined {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const unfolded = text.replace(/\r?\n[ \t]+/g, " ");
+  const match = unfolded.match(new RegExp(`(?:^|\\r?\\n)${escaped}:\\s*([^\\r\\n]+)`, "i"));
+  return match?.[1]?.trim();
 }
 
 function formatParticipant(participant: Participant): string {

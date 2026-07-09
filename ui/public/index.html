@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Mail Chat UI</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="workspace">
+        <div class="workspace-title">
+          <div class="workspace-logo">M</div>
+          <div>
+            <h1>Mail Chat</h1>
+            <p id="account-label">Not connected</p>
+          </div>
+        </div>
+
+        <button id="settings-button" class="ghost-button" type="button">Mail server settings</button>
+        <label class="search-box">
+          <span>Search</span>
+          <input id="search-input" type="search" placeholder="Find chat" />
+        </label>
+
+        <nav class="nav-groups" aria-label="Mail chat groups">
+          <section>
+            <h2>Unread</h2>
+            <div id="unread-list" class="channel-list"></div>
+          </section>
+          <section>
+            <h2>People and organizations</h2>
+            <div id="chat-list" class="channel-list"></div>
+          </section>
+        </nav>
+      </aside>
+
+      <main class="conversation">
+        <header class="conversation-header">
+          <div>
+            <h2 id="chat-title">Connect a mailbox</h2>
+            <p id="topic-title">Enter IMAP settings to load email threads as chats.</p>
+          </div>
+          <div class="header-actions">
+            <button id="sync-button" type="button" disabled>Sync</button>
+            <div class="export-menu">
+              <button id="export-button" type="button" disabled>Export</button>
+              <div id="export-menu" class="export-menu-panel hidden">
+                <button id="export-topic-md" type="button">Markdown</button>
+                <button id="export-topic-json" type="button">JSON</button>
+              </div>
+            </div>
+            <button id="compose-button" type="button" disabled>New message</button>
+          </div>
+        </header>
+
+        <div class="content-grid">
+          <aside class="topic-rail">
+            <div class="rail-title">Threads</div>
+            <div id="topic-list" class="topic-list"></div>
+          </aside>
+
+          <section class="thread-panel">
+            <div id="message-list" class="messages empty">
+              <div class="empty-state">
+                <h3>No mailbox connected</h3>
+                <p>Open settings, enter your mail server details, and sync messages.</p>
+              </div>
+            </div>
+
+            <form id="reply-form" class="composer hidden">
+              <textarea id="reply-text" rows="3" placeholder="Write a reply"></textarea>
+              <div class="composer-toolbar">
+                <span class="tool">@</span>
+                <span class="tool">B</span>
+                <span class="tool">I</span>
+                <span class="tool">S</span>
+                <span class="tool">Aa</span>
+                <span class="tool">📎</span>
+                <button type="submit">Send</button>
+              </div>
+            </form>
+          </section>
+        </div>
+      </main>
+    </div>
+
+    <dialog id="settings-dialog" class="settings-dialog">
+      <form id="settings-form" class="settings-form">
+        <div class="dialog-header">
+          <div>
+            <h2>Mail server settings</h2>
+            <p>Connect a real mailbox through the library and show messages as chats.</p>
+          </div>
+          <button id="settings-close" class="icon-button" type="button">×</button>
+        </div>
+        <div id="settings-error" class="form-error hidden"></div>
+
+        <div class="settings-grid">
+          <label>
+            Email address
+            <input id="local-address" name="localAddress" type="email" required />
+          </label>
+          <label>
+            Messages to load
+            <input id="max-messages" name="maxMessages" type="number" min="1" max="500" value="50" />
+          </label>
+          <label>
+            IMAP host
+            <input id="imap-host" name="imapHost" placeholder="imap.example.com" required />
+          </label>
+          <label>
+            IMAP port
+            <input id="imap-port" name="imapPort" type="number" value="993" required />
+          </label>
+          <label>
+            IMAP user
+            <input id="imap-user" name="imapUser" autocomplete="username" required />
+          </label>
+          <label>
+            IMAP password
+            <input id="imap-pass" name="imapPass" type="password" autocomplete="current-password" required />
+          </label>
+          <label>
+            Mailbox
+            <input id="imap-mailbox" name="imapMailbox" value="INBOX" />
+          </label>
+          <label class="check-row">
+            <input id="imap-secure" name="imapSecure" type="checkbox" checked />
+            Secure IMAP
+          </label>
+        </div>
+
+        <label class="check-row smtp-toggle">
+          <input id="smtp-enabled" name="smtpEnabled" type="checkbox" />
+          Enable SMTP sending
+        </label>
+
+        <div id="smtp-fields" class="settings-grid disabled">
+          <label>
+            SMTP host
+            <input id="smtp-host" name="smtpHost" placeholder="smtp.example.com" />
+          </label>
+          <label>
+            SMTP port
+            <input id="smtp-port" name="smtpPort" type="number" value="465" />
+          </label>
+          <label>
+            SMTP user
+            <input id="smtp-user" name="smtpUser" autocomplete="username" />
+          </label>
+          <label>
+            SMTP password
+            <input id="smtp-pass" name="smtpPass" type="password" autocomplete="current-password" />
+          </label>
+          <label class="check-row">
+            <input id="smtp-secure" name="smtpSecure" type="checkbox" checked />
+            Secure SMTP
+          </label>
+        </div>
+
+        <div class="dialog-actions">
+          <button id="disconnect-button" type="button">Disconnect</button>
+          <button type="submit">Connect and sync</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="compose-dialog">
+      <form id="compose-form" method="dialog" class="compose-form">
+        <h2>New message</h2>
+        <label>
+          To
+          <input id="compose-to" type="email" required />
+        </label>
+        <label>
+          Subject
+          <input id="compose-subject" required />
+        </label>
+        <label>
+          Message
+          <textarea id="compose-text" rows="8" required></textarea>
+        </label>
+        <div class="dialog-actions">
+          <button id="compose-cancel" type="button">Cancel</button>
+          <button type="submit">Send</button>
+        </div>
+      </form>
+    </dialog>
+
+    <div id="toast" class="toast hidden"></div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

@@ -15,6 +15,9 @@ export interface RawEmail {
   readonly uid: number;
   readonly rfc822: Buffer;
   readonly receivedAt: Date;
+  readonly flags?: readonly string[] | undefined;
+  readonly labels?: readonly string[] | undefined;
+  readonly deleted?: boolean | undefined;
 }
 
 /**
@@ -54,11 +57,41 @@ export interface Message {
   readonly cc: readonly Participant[];
   readonly subject: string;
   readonly body: MessageBody;
+  readonly display?: MessagePresentation | undefined;
   readonly attachments: readonly Attachment[];
   readonly sentAt: Date;
   readonly read: boolean;
   readonly delivery: DeliveryState;
   readonly headers: ThreadHeaders;
+}
+
+/**
+ * Chat-optimized, reversible presentation derived from the original email body.
+ */
+export interface MessagePresentation {
+  readonly subject: string;
+  readonly text: string;
+  readonly kind: "normal" | "reply" | "forward";
+  readonly forwarded?: ForwardedMessagePresentation | undefined;
+  readonly hiddenParts?: MessageHiddenParts | undefined;
+}
+
+/**
+ * Metadata extracted from common forwarded-message blocks.
+ */
+export interface ForwardedMessagePresentation {
+  readonly from?: Participant | undefined;
+  readonly sentAt?: Date | undefined;
+  readonly subject?: string | undefined;
+}
+
+/**
+ * Email-only material hidden by default in chat UIs but kept available.
+ */
+export interface MessageHiddenParts {
+  readonly signature?: string | undefined;
+  readonly quotedText?: string | undefined;
+  readonly forwardingHeaders?: string | undefined;
 }
 
 /**
@@ -69,7 +102,22 @@ export type DeliveryState =
   | { readonly status: "sending" }
   | { readonly status: "sent"; readonly deliveredAt: Date }
   | { readonly status: "failed"; readonly failedAt: Date; readonly reason: string }
-  | { readonly status: "bounced"; readonly bouncedAt: Date; readonly reason: string };
+  | {
+      readonly status: "bounced";
+      readonly bouncedAt: Date;
+      readonly reason: string;
+      readonly dsn?: DeliveryStatusNotification | undefined;
+    };
+
+/**
+ * Structured delivery-status notification fields from RFC 3464 style bounce messages.
+ */
+export interface DeliveryStatusNotification {
+  readonly finalRecipient?: string | undefined;
+  readonly action?: string | undefined;
+  readonly status?: string | undefined;
+  readonly diagnosticCode?: string | undefined;
+}
 
 /**
  * Plain text and HTML variants suitable for UI rendering.
@@ -106,6 +154,8 @@ export interface ThreadHeaders {
   readonly messageId: string;
   readonly inReplyTo?: string | undefined;
   readonly references: readonly string[];
+  readonly threadIndex?: string | undefined;
+  readonly threadTopic?: string | undefined;
 }
 
 /**
@@ -122,6 +172,9 @@ export interface ParsedEmail {
   readonly attachments: readonly ParsedAttachment[];
   readonly inReplyTo?: string | undefined;
   readonly references: readonly string[];
+  readonly threadIndex?: string | undefined;
+  readonly threadTopic?: string | undefined;
+  readonly deliveryStatus?: DeliveryStatusNotification | undefined;
 }
 
 /**
@@ -155,6 +208,7 @@ export interface RawEmailRepository {
   save(rawEmail: RawEmail): Promise<void>;
   get(id: EntityId): Promise<RawEmail | undefined>;
   list(accountId: EntityId): Promise<readonly RawEmail[]>;
+  applyMailboxState?(state: MailboxMessageStateBatch): Promise<MailboxStateChangeResult>;
 }
 
 /**
@@ -181,6 +235,7 @@ export interface SyncStateRepository {
  */
 export interface ConversationRepository {
   upsertProjection(projection: ConversationProjection): Promise<void>;
+  findTopicByMessageHeaderIds?(headerMessageIds: readonly string[]): Promise<Topic | undefined>;
   listChats(): Promise<readonly Chat[]>;
   getChat(chatId: EntityId): Promise<Chat | undefined>;
   listTopics(chatId: EntityId): Promise<readonly Topic[]>;
@@ -216,7 +271,10 @@ export interface MailSource {
   connect(): Promise<void>;
   disconnect(): Promise<void>;
   getMailboxState(): Promise<MailboxState>;
+  getMailboxStates?(): Promise<readonly MailboxState[]>;
   fetchNew(options?: FetchNewOptions): AsyncIterable<RawEmail>;
+  fetchMessageStates?(): AsyncIterable<MailboxMessageState>;
+  selectMailbox?(mailbox: string): Promise<MailboxState>;
   watch?(onChange: () => Promise<void> | void, options?: WatchOptions): Promise<WatchHandle>;
   listMailboxes?(): Promise<readonly MailboxInfo[]>;
   markRead(rawEmailId: EntityId): Promise<void>;
@@ -244,6 +302,35 @@ export interface MailboxState {
   readonly mailbox: string;
   readonly uidValidity?: string | undefined;
   readonly uidNext?: number | undefined;
+}
+
+/**
+ * Lightweight mutable mailbox state for an already known remote message.
+ */
+export interface MailboxMessageState {
+  readonly accountId: EntityId;
+  readonly mailbox: string;
+  readonly uid: number;
+  readonly flags: readonly string[];
+  readonly deleted?: boolean | undefined;
+}
+
+/**
+ * Complete state observed for one mailbox during a sync pass.
+ */
+export interface MailboxMessageStateBatch {
+  readonly accountId: EntityId;
+  readonly mailbox: string;
+  readonly messages: readonly MailboxMessageState[];
+}
+
+/**
+ * Projection ids affected by mailbox state reconciliation.
+ */
+export interface MailboxStateChangeResult {
+  readonly changedMessageIds: readonly EntityId[];
+  readonly changedTopicIds: readonly EntityId[];
+  readonly changedChatIds: readonly EntityId[];
 }
 
 /**
@@ -280,6 +367,7 @@ export interface MailboxRoleMap {
  * Limits for fetching new raw email from a source.
  */
 export interface FetchNewOptions {
+  readonly mailbox?: string | undefined;
   readonly afterUid?: number | undefined;
   readonly maxMessages?: number | undefined;
   readonly since?: Date | undefined;
@@ -401,13 +489,40 @@ export interface SearchResult {
 }
 
 /**
+ * Export format for human review and LLM ingestion.
+ */
+export type ConversationExportFormat = "markdown" | "json";
+
+/**
+ * Export options shared by topic and chat export APIs.
+ */
+export interface ConversationExportOptions {
+  readonly format: ConversationExportFormat;
+  readonly includeHiddenParts?: boolean | undefined;
+  readonly includeRawBody?: boolean | undefined;
+}
+
+/**
+ * Serializable export artifact returned by core and HTTP APIs.
+ */
+export interface ConversationExport {
+  readonly filename: string;
+  readonly contentType: string;
+  readonly content: string;
+}
+
+/**
  * Options for one synchronization pass.
  */
 export interface SyncOptions {
   readonly maxMessages?: number | undefined;
   readonly since?: Date | undefined;
   readonly useStoredCursor?: boolean | undefined;
+  readonly mailboxes?: readonly string[] | undefined;
+  readonly includeSpecialUse?: readonly MailboxRole[] | undefined;
 }
+
+export type MailboxRole = "inbox" | "sent" | "archive" | "trash" | "drafts" | "junk";
 
 /**
  * Event payloads emitted by MailChatEngine.
@@ -430,15 +545,35 @@ export type MailChatEvent =
   | { readonly type: "delivery.updated"; readonly failure: DeliveryFailure }
   | { readonly type: "sync.started"; readonly options: SyncOptions }
   | { readonly type: "sync.completed"; readonly result: SyncResultSnapshot }
-  | { readonly type: "sync.failed"; readonly failure: SyncFailure };
+  | { readonly type: "sync.failed"; readonly failure: SyncFailure }
+  | { readonly type: "sync.message.failed"; readonly failure: SyncMessageFailure };
 
 /**
  * Event-safe snapshot of a completed sync pass.
  */
 export interface SyncResultSnapshot {
   readonly imported: number;
+  readonly skipped: number;
+  readonly mailboxes: readonly SyncMailboxResult[];
   readonly lastUid?: number | undefined;
   readonly uidValidity?: string | undefined;
+}
+
+export interface SyncMailboxResult {
+  readonly mailbox: string;
+  readonly imported: number;
+  readonly skipped: number;
+  readonly lastUid?: number | undefined;
+  readonly uidValidity?: string | undefined;
+}
+
+export interface SyncMessageFailure {
+  readonly rawEmailId: EntityId;
+  readonly accountId: EntityId;
+  readonly mailbox: string;
+  readonly uid: number;
+  readonly failedAt: Date;
+  readonly reason: string;
 }
 
 /**

@@ -50,7 +50,10 @@ export type {
  * Convenience SDK factory for applications that want local SQLite storage.
  */
 export function createSqliteEngine(options: CreateSqliteEngineOptions): MailChatEngine {
-  const store = new SqliteMailChatStore(options.databasePath);
+  const store = new SqliteMailChatStore(options.databasePath, {
+    attachmentBlobDirectory: options.attachmentBlobDirectory,
+    attachmentInlineLimitBytes: options.attachmentInlineLimitBytes,
+  });
   return new MailChatEngine({
     source: options.source,
     transport: options.transport,
@@ -62,6 +65,7 @@ export function createSqliteEngine(options: CreateSqliteEngineOptions): MailChat
     localAddresses: options.localAddresses,
     outboundAccountId: options.outboundAccountId,
     sentMailbox: options.sentMailbox,
+    connectTransportOnConnect: options.connectTransportOnConnect,
   });
 }
 
@@ -77,4 +81,7 @@ export interface CreateSqliteEngineOptions {
   readonly composer?: EmailComposer | undefined;
   readonly outboundAccountId?: EntityId | undefined;
   readonly sentMailbox?: string | undefined;
+  readonly connectTransportOnConnect?: boolean | undefined;
+  readonly attachmentBlobDirectory?: string | undefined;
+  readonly attachmentInlineLimitBytes?: number | undefined;
 }

@@ -1,19 +1,20 @@
 {
   "name": "mail-chat-engine",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Email-to-chat engine with raw RFC822 storage, conversation indexing, and transport adapters.",
   "type": "module",
   "license": "MIT",
   "packageManager": "pnpm@9.15.0",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
-  "files": ["dist", "README.md", "LICENSE"],
+  "files": ["dist", "README.md", "CHANGELOG.md", "LICENSE"],
   "scripts": {
     "build": "tsc -b && tsup",
     "check": "biome check . && tsc -b",
     "format": "biome format --write .",
     "lint": "biome lint .",
     "prepack": "pnpm build",
+    "client:light": "tsx ui/server.ts",
     "smoke:real-mail": "tsx scripts/real-mail-smoke.ts",
     "test": "vitest run"
   },

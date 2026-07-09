@@ -10,6 +10,8 @@ Raw RFC822-письмо хранится без изменений и остае
 Исходящие сообщения живут по тому же правилу. `sendMessage()`, `reply()`, `replyAll()` и
 `forward()` отправляют письмо через настроенный транспорт, собирают нормальный RFC822/MIME,
 сохраняют его в папку отправленных и индексируют обратно в чат-проекцию.
+SMTP подключается лениво по умолчанию, поэтому чтение почты может стартовать без доступной
+отправки.
 
 ## Зачем существует библиотека
 
@@ -64,6 +66,7 @@ pnpm build
 pnpm test
 pnpm check
 pnpm format
+pnpm client:light
 pnpm smoke:real-mail
 ```
 
@@ -178,9 +181,12 @@ SSE, единый формат ошибок и OpenAPI, а не на внутр�
 ## Структура проекта
 
 - `packages/core`: доменная логика писем, чатов, тем, сообщений, событий и портов ядра.
+  Здесь же строится `Message.display` - чат-ориентированное представление письма без
+  forwarding-заголовков, длинных подписей и цитат, при сохранении исходного `Message.body`.
 - `packages/imap`: IMAP-адаптер на `imapflow`, который получает raw RFC822-письма.
 - `packages/smtp`: SMTP-адаптер на `nodemailer`, который отправляет подготовленные письма.
 - `packages/storage`: SQLite-хранилище raw email, cursor-состояний и производных проекций.
+  Крупные вложения можно вынести во внешний blob-каталог.
 - `packages/server`: framework-neutral HTTP/WebSocket API поверх `MailChatEngine`.
 - `packages/client`: SDK для приложений, публичный entrypoint пакета и удобные фабрики.
 - `packages/types`: публичные доменные типы, интерфейсы и ошибки валидации.
@@ -194,8 +200,8 @@ SSE, единый формат ошибок и OpenAPI, а не на внутр�
 
 Сейчас движок уже можно подключить к тестовому IMAP/SMTP-ящику. Начинайте с отдельного почтового
 аккаунта или копии ящика. IMAP-адаптер открывает mailbox в read-only режиме по умолчанию, хранит
-cursor по UID и поддерживает ограничение `maxMessages`, поэтому повторный запуск не перечитывает
-уже обработанные письма при неизменном `UIDVALIDITY`.
+cursor по UID для каждой папки и поддерживает ограничение `maxMessages`, поэтому повторный запуск
+не перечитывает уже обработанные письма при неизменном `UIDVALIDITY`.
 
 Минимальный безопасный сценарий:
 
@@ -212,24 +218,48 @@ pnpm smoke:real-mail
    использует `MAIL_CHAT_MAX_MESSAGES`, чтобы первый запуск не забрал весь ящик.
 6. Только после этого проверять `sendMessage()`, `reply()`, `replyAll()` и `forward()`.
 
+Для ручной проверки рядом есть легковесный веб-клиент:
+
+```bash
+pnpm client:light
+```
+
+Он открывается на `http://127.0.0.1:5177` по умолчанию и показывает Mattermost-подобный UI.
+Настройки IMAP/SMTP можно ввести прямо в окне `Mail server settings`; если `.env` есть, форма
+будет предзаполнена из него. После `Connect and sync` клиент синхронизирует реальный IMAP-ящик
+через `mail-chat-engine` и показывает интерфейс `Chat -> Topic -> Message`.
+Если SMTP выключен, клиент работает в режиме чтения: синхронизация, просмотр чатов, тем,
+сообщений и событий. Чтобы отправлять новые сообщения и ответы, включите SMTP в форме настроек
+или через `MAIL_CHAT_SMTP_ENABLED=true` в `.env`.
+
 То, что уже есть для безопасного первого запуска:
 
 - IMAP read-only по умолчанию;
-- `uidValidity` и последний UID в SQLite;
+- ленивое SMTP-подключение для read-only режима;
+- `uidValidity` и последний UID в SQLite для каждой папки;
 - инкрементальная синхронизация через сохраненный cursor;
+- синхронизация нескольких папок через `mailboxes` и `includeSpecialUse`;
+- импорт IMAP flags, включая `\Seen`, и пересчет read/unread;
+- сверка удаленных, перемещенных и измененных сообщений по mailbox state;
 - ограничение `maxMessages`;
 - IMAP IDLE/watch через `watch()`;
 - события `message.created`, `message.updated`, `topic.updated`, `chat.updated`,
-  `delivery.updated`, `sync.started`, `sync.completed`, `sync.failed`;
+  `delivery.updated`, `sync.started`, `sync.completed`, `sync.failed`,
+  `sync.message.failed`;
 - special-use mapping для `INBOX`, `Sent`, `Archive`, `Trash`, `Drafts`, `Junk`;
+- расширенный DSN-разбор bounce-писем: `Final-Recipient`, `Action`, `Status`,
+  `Diagnostic-Code`;
+- стабильные ID вложений при повторной индексации;
+- `Message.display` для чатового отображения писем с возможностью раскрыть скрытую подпись,
+  цитату и заголовки пересылки;
+- опциональное внешнее хранение крупных вложений через `attachmentBlobDirectory` и
+  `attachmentInlineLimitBytes`;
 - импорт локальных `.eml` файлов через `EmlFileMailSource`;
 - локальная SQLite-база в `tmp/`, если использовать `.env.example` как основу.
 
 Перед работой с боевым ящиком стоит дописать:
 
 - retry/outbox для повторной отправки после SMTP-ошибки;
-- расширенный разбор delivery status notification по RFC 3464;
-- синхронизацию удаления/архивации/перемещения писем между IMAP и проекцией;
 - тесты на реальные `.eml` файлы из Gmail, Outlook и Apple Mail, если такие fixture-файлы можно
   добавить в репозиторий без персональных данных.
 
